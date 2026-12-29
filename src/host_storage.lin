@@ -1,4 +1,4 @@
-//! Hosted filesystem adapter bridging `storage-kit.PageIo` and `storage-kit.FilePageIo`
+//! Hosted filesystem adapter bridging `storage.PageIo` and `storage.FilePageIo`
 //! to `fs-bare`'s zero-GC `BlockDevice` trait.
 //!
 //! Isolated behind `@file:When(BuildTarget.HAS_FS)` so the core filesystem compiles cleanly
@@ -6,9 +6,9 @@
 
 @file:When(BuildTarget.HAS_FS)
 
-import storage_kit
+import storage
 
-fun MapStorageErr(e: storage_kit.StorageError) -> FsError {
+fun MapStorageErr(e: storage.StorageError) -> FsError {
 	match e.kind {
 		.InvalidInput => NewFsError(.InvalidInput, e.ToString())
 		.OutOfRange => NewFsError(.OutOfRange, e.ToString())
@@ -18,7 +18,7 @@ fun MapStorageErr(e: storage_kit.StorageError) -> FsError {
 	}
 }
 
-/// Bridges any `storage_kit.PageIo` implementation (`FilePageIo`, `MemPageIo`, etc.)
+/// Bridges any `storage.PageIo` implementation (`FilePageIo`, `MemPageIo`, etc.)
 /// to `fs-bare`'s `BlockDevice` contract with a reusable read buffer.
 pub struct PageIoBlockDevice[P] {
 	io: P
@@ -26,7 +26,7 @@ pub struct PageIoBlockDevice[P] {
 	readBuf: List[U8]
 }
 
-def[P] PageIoBlockDevice[P] where P: storage_kit.PageIo {
+def[P] PageIoBlockDevice[P] where P: storage.PageIo {
 	/// Wraps `io` as a fixed-capacity `BlockDevice` with `blockCount` blocks of `FS_BLOCK_SIZE`.
 	/// Extends the underlying `PageIo` to `blockCount` pages if it currently has fewer pages.
 	pub fun New(io: P, blockCount: I64) -> PageIoBlockDevice[P] ! FsError {
@@ -51,7 +51,7 @@ def[P] PageIoBlockDevice[P] where P: storage_kit.PageIo {
 		.Ok(PageIoBlockDevice[P]{ io: io; blockCount: blockCount; readBuf: buf })
 	}
 
-	/// Closes the underlying `storage_kit.PageIo` handle idempotently.
+	/// Closes the underlying `storage.PageIo` handle idempotently.
 	pub fun Close(self) -> Unit ! FsError {
 		match self.io.Close() {
 			.Ok(_) => .Ok(.())
@@ -60,7 +60,7 @@ def[P] PageIoBlockDevice[P] where P: storage_kit.PageIo {
 	}
 }
 
-def[P] PageIoBlockDevice[P]: BlockDevice where P: storage_kit.PageIo {
+def[P] PageIoBlockDevice[P]: BlockDevice where P: storage.PageIo {
 	pub fun BlockSize(self) -> I64 {
 		FS_BLOCK_SIZE
 	}
@@ -104,14 +104,14 @@ def[P] PageIoBlockDevice[P]: BlockDevice where P: storage_kit.PageIo {
 	}
 }
 
-/// Opens or creates a host disk image file via `storage_kit.FilePageIo` and wraps it
+/// Opens or creates a host disk image file via `storage.FilePageIo` and wraps it
 /// as a `BlockDevice` of `blockCount` 4 KiB blocks.
-pub fun OpenHostFileBlockDevice(path: String, blockCount: I64) -> PageIoBlockDevice[storage_kit.FilePageIo] ! FsError {
-	let fileIo = match storage_kit.FilePageIo.Open(path, FS_BLOCK_SIZE) {
+pub fun OpenHostFileBlockDevice(path: String, blockCount: I64) -> PageIoBlockDevice[storage.FilePageIo] ! FsError {
+	let fileIo = match storage.FilePageIo.Open(path, FS_BLOCK_SIZE) {
 		.Ok(io) => io
 		.Err(e) => return .Err(MapStorageErr(e))
 	}
-	match PageIoBlockDevice[storage_kit.FilePageIo].New(fileIo, blockCount) {
+	match PageIoBlockDevice[storage.FilePageIo].New(fileIo, blockCount) {
 		.Ok(dev) => .Ok(dev)
 		.Err(err) => {
 			_ = fileIo.Close()

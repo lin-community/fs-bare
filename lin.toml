@@ -3,9 +3,9 @@ name = "fs-bare"
 version = "0.1.0"
 lin = ">=0.22.0"
 entry = "src"
-description = "Zero-GC pure-Lin bare-metal COW block filesystem with dual-slot atomic superblocks, CRC32C integrity, bad-block skip list, and optional storage-kit PageIo adapter."
-description_zh = "零 GC 纯 Lin 裸机写时复制（COW）块文件系统：双槽位原子超级块、CRC32C 端到端校验、坏块跳过表与可选 storage-kit PageIo 宿主适配。"
+description = "Zero-GC pure-Lin bare-metal COW block filesystem with dual-slot atomic superblocks, CRC32C integrity, bad-block skip list, and optional storage PageIo adapter."
+description_zh = "零 GC 纯 Lin 裸机写时复制（COW）块文件系统：双槽位原子超级块、CRC32C 端到端校验、坏块跳过表与可选 storage PageIo 宿主适配。"
 license = "Apache-2.0"
 
 [dependencies]
-storage_kit = { pkg = "lin-community/storage-kit", version = ">=0.1.0" }
+storage = { pkg = "lin-community/storage", version = ">=0.1.0" }

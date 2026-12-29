@@ -1,7 +1,7 @@
 @file:When(BuildTarget.IS_TEST)
 
 import std.testing
-import storage_kit
+import storage
 
 fun MakeZeroList(n: I64) -> List[U8] {
 	let out = List[U8].WithCapacity(n)
@@ -56,8 +56,8 @@ fun TestCrc32cRfc3720Vectors(t: ^testing.Test) {
 	// Incremental update must match single-shot CRC32C.
 	let c2 = Crc32cUpdate(Crc32c(pat.AsSlice()[0..137]), pat.AsSlice()[137..4096])
 	t.Equal(c1, c2)
-	// Cross-check against storage_kit.Crc32c reference implementation.
-	t.Equal(c1, storage_kit.Crc32c(pat.AsSlice()))
+	// Cross-check against storage.Crc32c reference implementation.
+	t.Equal(c1, storage.Crc32c(pat.AsSlice()))
 }
 
 @Test
@@ -580,12 +580,12 @@ fun TestCrashRecovery1000Rounds(t: ^testing.Test) {
 
 @Test
 fun TestHostStorageKitAdapter(t: ^testing.Test) {
-	// 1. Bridge storage_kit.MemPageIo
-	let memIo = match storage_kit.MemPageIo.New(FS_BLOCK_SIZE) {
+	// 1. Bridge storage.MemPageIo
+	let memIo = match storage.MemPageIo.New(FS_BLOCK_SIZE) {
 		.Ok(m) => m
 		.Err(e) => panic e.ToString()
 	}
-	var dev = match PageIoBlockDevice[storage_kit.MemPageIo].New(memIo, 32) {
+	var dev = match PageIoBlockDevice[storage.MemPageIo].New(memIo, 32) {
 		.Ok(d) => d
 		.Err(e) => panic e.ToString()
 	}
@@ -597,7 +597,7 @@ fun TestHostStorageKitAdapter(t: ^testing.Test) {
 		.Ok(id) => id
 		.Err(e) => panic e.ToString()
 	}
-	let msg = b"bridged via storage-kit PageIo"
+	let msg = b"bridged via storage PageIo"
 	_ = match mfs.WriteFile(var dev, b"/note.txt", 0, msg) {
 		.Ok(n) => n
 		.Err(e) => panic e.ToString()
@@ -618,7 +618,7 @@ fun TestHostStorageKitAdapter(t: ^testing.Test) {
 		.Err(e) => panic e.ToString()
 	}
 
-	// 2. Bridge real host file via storage_kit.FilePageIo
+	// 2. Bridge real host file via storage.FilePageIo
 	let tmpDir = t.TempDir()
 	let imgPath = tmpDir + "/disk.img"
 	var fdev = match OpenHostFileBlockDevice(imgPath, 24) {

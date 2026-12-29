@@ -2,7 +2,7 @@
 //! `MemoryBlockDevice` (usable in `--bare` freestanding environments with caller-provided buffers).
 @file:NoGC
 
-/// Fixed filesystem block size in bytes (4 KiB, aligned with `storage-kit.PAGE_SIZE_4K`).
+/// Fixed filesystem block size in bytes (4 KiB, aligned with `storage.PAGE_SIZE_4K`).
 pub const FS_BLOCK_SIZE: I64 = 4096
 
 /// Zero-dependency bare-metal block storage DIP contract.

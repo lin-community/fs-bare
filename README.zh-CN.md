@@ -12,7 +12,7 @@
   - `src/core.lin`：超级块、分配位图与坏块跳过表、分片 Inode 表（含逐块 CRC32C）及目录项表编解码。
   - `src/fs.lin`：掉电原子双槽位 COW 文件系统核心（`FsBare`）。
 - **宿主适配层（`@file:When(BuildTarget.HAS_FS)`）**：
-  - `src/host_storage.lin`：将 `lin-community/storage-kit`（`storage_kit.PageIo` 与 `storage_kit.FilePageIo`）桥接至 `fs-bare` 的 `BlockDevice` 契约（`PageIoBlockDevice[P]` 与 `OpenHostFileBlockDevice`），在宿主平台复用 `storage-kit` 而不破坏 `--bare` 兼容性。
+  - `src/host_storage.lin`：将 `lin-community/storage`（`storage.PageIo` 与 `storage.FilePageIo`）桥接至 `fs-bare` 的 `BlockDevice` 契约（`PageIoBlockDevice[P]` 与 `OpenHostFileBlockDevice`），在宿主平台复用 `storage` 而不破坏 `--bare` 兼容性。
 
 ## 特性
 

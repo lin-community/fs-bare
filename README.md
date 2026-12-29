@@ -12,7 +12,7 @@ Zero-GC, 100% safe pure-Lin bare-metal Copy-on-Write (COW) block filesystem desi
   - `src/core.lin`: Superblock, allocation bitmap + bad-block skip list, sharded inode table (per-block CRC32C), and directory table codecs.
   - `src/fs.lin`: Power-loss atomic dual-slot COW filesystem (`FsBare`).
 - **Hosted Adapter (`@file:When(BuildTarget.HAS_FS)`)**:
-  - `src/host_storage.lin`: Bridges `lin-community/storage-kit` (`storage_kit.PageIo` and `storage_kit.FilePageIo`) to `fs-bare`'s `BlockDevice` trait (`PageIoBlockDevice[P]` and `OpenHostFileBlockDevice`), keeping the core 100% `--bare` compatible while reusing `storage-kit` on hosted OS targets.
+  - `src/host_storage.lin`: Bridges `lin-community/storage` (`storage.PageIo` and `storage.FilePageIo`) to `fs-bare`'s `BlockDevice` trait (`PageIoBlockDevice[P]` and `OpenHostFileBlockDevice`), keeping the core 100% `--bare` compatible while reusing `storage` on hosted OS targets.
 
 ## Features
 
