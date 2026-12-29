@@ -1,0 +1,706 @@
+//! On-disk metadata formats, COW allocation bitmap, bad-block skip list,
+//! inode table, and directory table serialization for `fs-bare`.
+@file:NoGC
+
+/// Superblock magic (`"FSBARE01"`).
+pub const FS_MAGIC: U64 = 0x4653424152453031u64
+
+/// Current on-disk filesystem format version.
+pub const FS_VERSION: U32 = 1u32
+
+/// Internal block magics for metadata verification.
+const MAGIC_BITMAP: U32 = 0x424D4150u32
+const MAGIC_INODE: U32 = 0x494E4F44u32
+const MAGIC_DIR: U32 = 0x44495254u32
+
+/// Minimum number of 4 KiB blocks required to format a dual-slot COW volume.
+pub const MIN_VOLUME_BLOCKS: I64 = 16
+
+/// Maximum number of blocks tracked by the single-block allocation bitmap (`3804 * 8`).
+pub const MAX_VOLUME_BLOCKS: I64 = 30432
+
+/// Number of bitmap bytes stored inside the bitmap metadata block.
+const BITMAP_BYTES: I64 = 3804
+
+/// Maximum number of bad blocks tracked in the bad-block skip list.
+pub const MAX_BAD_BLOCKS: I64 = 64
+
+/// Inodes stored per inode metadata block (`31 * 128 + 32 = 4000 <= 4092`).
+pub const INODES_PER_BLOCK: I64 = 31
+
+/// Total inode table capacity across the two inode metadata blocks (`2 * 31 = 62`).
+pub const MAX_INODES: I64 = 62
+
+/// Maximum direct 4 KiB data blocks per file (`12 * 4096 = 49152` bytes).
+pub const MAX_FILE_BLOCKS: I64 = 12
+
+/// Maximum file size in bytes (`48 KiB`).
+pub const MAX_FILE_SIZE: I64 = 49152
+
+/// Maximum directory entries across the filesystem (`63 * 64 + 32 = 4064 <= 4092`).
+pub const MAX_DIR_ENTRIES: I64 = 63
+
+/// Maximum byte length of a single path component (file or directory name).
+pub const MAX_NAME_LEN: I64 = 52
+
+/// Reserved inode ID of the root directory `/`.
+pub const ROOT_INODE_ID: U32 = 1u32
+
+/// Block offset of CRC32C trailer within every 4 KiB metadata block.
+const BLOCK_CRC_OFFSET: I64 = 4092
+
+/// Filesystem object type stored in inodes and directory entries.
+pub enum InodeKind {
+	Free
+	File
+	Dir
+}
+
+def InodeKind: Eq {
+	pub fun Eq(self, other: InodeKind) -> Bool {
+		match self {
+			.Free => match other {
+				.Free => true
+				_ => false
+			}
+			.File => match other {
+				.File => true
+				_ => false
+			}
+			.Dir => match other {
+				.Dir => true
+				_ => false
+			}
+		}
+	}
+
+	@Inline
+	pub fun ToU8(self) -> U8 {
+		match self {
+			.Free => 0u8
+			.File => 1u8
+			.Dir => 2u8
+		}
+	}
+
+	@Inline
+	pub fun FromU8(v: U8) -> InodeKind ! FsError {
+		if v == 0u8 {
+			return .Ok(.Free)
+		}
+		if v == 1u8 {
+			return .Ok(.File)
+		}
+		if v == 2u8 {
+			return .Ok(.Dir)
+		}
+		.Err(NewFsError(.Corrupt, "fs-bare: invalid inode kind tag"))
+	}
+}
+
+/// Decoded dual-slot superblock header (stored in Block 0 and Block 1).
+pub struct Superblock {
+	pub magic: U64
+	pub version: U32
+	pub blockSize: U32
+	pub totalBlocks: U64
+	pub generation: U64
+	pub slotIndex: U32
+	pub nextInodeId: U32
+	pub metaBitmapBlock: U64
+	pub metaInodeBlock0: U64
+	pub metaInodeBlock1: U64
+	pub metaDirBlock: U64
+	pub metaBitmapCrc: U32
+	pub metaInodeCrc0: U32
+	pub metaInodeCrc1: U32
+	pub metaDirCrc: U32
+	pub badBlockCount: U32
+}
+
+def Superblock {
+	pub fun Zero() -> Superblock {
+		Superblock{
+			magic: 0u64
+			version: 0u32
+			blockSize: 0u32
+			totalBlocks: 0u64
+			generation: 0u64
+			slotIndex: 0u32
+			nextInodeId: 0u32
+			metaBitmapBlock: 0u64
+			metaInodeBlock0: 0u64
+			metaInodeBlock1: 0u64
+			metaDirBlock: 0u64
+			metaBitmapCrc: 0u32
+			metaInodeCrc0: 0u32
+			metaInodeCrc1: 0u32
+			metaDirCrc: 0u32
+			badBlockCount: 0u32
+		}
+	}
+}
+
+/// Encodes `sb` into a 4 KiB block buffer `dst` and writes its trailing CRC32C checksum.
+pub fun EncodeSuperblock(sb: Superblock, dst: Slice[U8]) -> Unit ! FsError {
+	if dst.Len() != FS_BLOCK_SIZE {
+		return .Err(NewFsError(.InvalidInput, "fs-bare: superblock buffer must be 4096 bytes"))
+	}
+	ZeroSlice(dst)
+	PutU64Le(dst, 0, sb.magic)
+	PutU32Le(dst, 8, sb.version)
+	PutU32Le(dst, 12, sb.blockSize)
+	PutU64Le(dst, 16, sb.totalBlocks)
+	PutU64Le(dst, 24, sb.generation)
+	PutU32Le(dst, 32, sb.slotIndex)
+	PutU32Le(dst, 36, sb.nextInodeId)
+	PutU64Le(dst, 40, sb.metaBitmapBlock)
+	PutU64Le(dst, 48, sb.metaInodeBlock0)
+	PutU64Le(dst, 56, sb.metaInodeBlock1)
+	PutU64Le(dst, 64, sb.metaDirBlock)
+	PutU32Le(dst, 72, sb.metaBitmapCrc)
+	PutU32Le(dst, 76, sb.metaInodeCrc0)
+	PutU32Le(dst, 80, sb.metaInodeCrc1)
+	PutU32Le(dst, 84, sb.metaDirCrc)
+	PutU32Le(dst, 88, sb.badBlockCount)
+	let crc = Crc32c(dst[0..BLOCK_CRC_OFFSET])
+	PutU32Le(dst, BLOCK_CRC_OFFSET, crc)
+	.Ok(.())
+}
+
+/// Decodes and strictly validates a 4 KiB superblock buffer for `expectedSlot` (`0` or `1`)
+/// against `devBlocks`.
+pub fun DecodeSuperblock(buf: Slice[U8], expectedSlot: U32, devBlocks: I64) -> Superblock ! FsError {
+	if buf.Len() != FS_BLOCK_SIZE {
+		return .Err(NewFsError(.InvalidInput, "fs-bare: superblock buffer must be 4096 bytes"))
+	}
+	let storedCrc = GetU32Le(buf, BLOCK_CRC_OFFSET)
+	let calcCrc = Crc32c(buf[0..BLOCK_CRC_OFFSET])
+	if storedCrc != calcCrc {
+		return .Err(NewFsError(.Corrupt, "fs-bare: superblock CRC32C mismatch"))
+	}
+	let magic = GetU64Le(buf, 0)
+	if magic != FS_MAGIC {
+		return .Err(NewFsError(.Corrupt, "fs-bare: invalid superblock magic"))
+	}
+	let version = GetU32Le(buf, 8)
+	if version != FS_VERSION {
+		return .Err(NewFsError(.Corrupt, "fs-bare: unsupported superblock version"))
+	}
+	let blockSize = GetU32Le(buf, 12)
+	if blockSize as I64 != FS_BLOCK_SIZE {
+		return .Err(NewFsError(.Corrupt, "fs-bare: superblock blockSize mismatch"))
+	}
+	let totalBlocks = GetU64Le(buf, 16)
+	if totalBlocks < MIN_VOLUME_BLOCKS as U64 || totalBlocks > devBlocks as U64 ||
+			totalBlocks > MAX_VOLUME_BLOCKS as U64 {
+		return .Err(NewFsError(.Corrupt, "fs-bare: superblock totalBlocks out of range"))
+	}
+	let generation = GetU64Le(buf, 24)
+	if generation == 0u64 {
+		return .Err(NewFsError(.Corrupt, "fs-bare: superblock generation must be > 0"))
+	}
+	let slotIndex = GetU32Le(buf, 32)
+	if slotIndex != expectedSlot {
+		return .Err(NewFsError(.Corrupt, "fs-bare: superblock slotIndex mismatch"))
+	}
+	let nextInodeId = GetU32Le(buf, 36)
+	if nextInodeId <= ROOT_INODE_ID {
+		return .Err(NewFsError(.Corrupt, "fs-bare: superblock nextInodeId invalid"))
+	}
+	let metaBitmapBlock = GetU64Le(buf, 40)
+	let metaInodeBlock0 = GetU64Le(buf, 48)
+	let metaInodeBlock1 = GetU64Le(buf, 56)
+	let metaDirBlock = GetU64Le(buf, 64)
+	if metaBitmapBlock < 2u64 || metaBitmapBlock >= totalBlocks || metaInodeBlock0 < 2u64 ||
+			metaInodeBlock0 >= totalBlocks || metaInodeBlock1 < 2u64 ||
+			metaInodeBlock1 >= totalBlocks || metaDirBlock < 2u64 || metaDirBlock >= totalBlocks {
+		return .Err(NewFsError(.Corrupt, "fs-bare: superblock metadata block pointer out of range"))
+	}
+	let badBlockCount = GetU32Le(buf, 88)
+	if badBlockCount as I64 > MAX_BAD_BLOCKS {
+		return .Err(NewFsError(.Corrupt, "fs-bare: superblock badBlockCount out of range"))
+	}
+	.Ok(Superblock{
+		magic: magic
+		version: version
+		blockSize: blockSize
+		totalBlocks: totalBlocks
+		generation: generation
+		slotIndex: slotIndex
+		nextInodeId: nextInodeId
+		metaBitmapBlock: metaBitmapBlock
+		metaInodeBlock0: metaInodeBlock0
+		metaInodeBlock1: metaInodeBlock1
+		metaDirBlock: metaDirBlock
+		metaBitmapCrc: GetU32Le(buf, 72)
+		metaInodeCrc0: GetU32Le(buf, 76)
+		metaInodeCrc1: GetU32Le(buf, 80)
+		metaDirCrc: GetU32Le(buf, 84)
+		badBlockCount: badBlockCount
+	})
+}
+
+/// Fixed-size block allocation bitmap paired with the bad-block skip list.
+pub struct BitmapState {
+	pub totalBlocks: I64
+	pub badBlockCount: I64
+	pub badBlocks: Array[U32, 64]
+	pub bits: Array[U8, 3804]
+}
+
+def BitmapState {
+	/// Initializes an empty bitmap for `totalBlocks` with superblock slots `0` and `1` reserved.
+	pub fun New(totalBlocks: I64) -> BitmapState {
+		var st = BitmapState{
+			totalBlocks: totalBlocks
+			badBlockCount: 0
+			badBlocks: Array.Zero()
+			bits: Array.Zero()
+		}
+		st.SetAllocated(0, true)
+		st.SetAllocated(1, true)
+		st
+	}
+
+	/// Returns `true` if `blk` is currently marked allocated.
+	@Inline
+	pub fun IsAllocated(self, blk: I64) -> Bool {
+		if blk < 0 || blk >= self.totalBlocks {
+			return true
+		}
+		let byteIdx = blk / 8
+		let bitMask = 1u8 << ((blk % 8) as U8)
+		(self.bits[byteIdx] & bitMask) != 0u8
+	}
+
+	/// Sets or clears the allocation bit for `blk` (blocks `0` and `1` remain permanently reserved).
+	@Inline
+	pub fun SetAllocated(var self, blk: I64, used: Bool) {
+		if blk < 0 || blk >= self.totalBlocks {
+			return
+		}
+		if blk < 2 && !used {
+			return
+		}
+		let byteIdx = blk / 8
+		let bitMask = 1u8 << ((blk % 8) as U8)
+		if used {
+			self.bits[byteIdx] = self.bits[byteIdx] | bitMask
+		} else {
+			self.bits[byteIdx] = self.bits[byteIdx] & ~bitMask
+		}
+	}
+
+	/// Returns `true` if `blk` appears in the bad-block skip list.
+	pub fun IsBadBlock(self, blk: I64) -> Bool {
+		if blk < 0 || blk >= self.totalBlocks {
+			return false
+		}
+		let target = blk as U32
+		var i: I64 = 0
+		for i < self.badBlockCount {
+			if self.badBlocks[i] == target {
+				return true
+			}
+			i += 1
+		}
+		false
+	}
+
+	/// Appends `blk` to the bad-block skip list (idempotent if already present).
+	pub fun AddBadBlock(var self, blk: I64) -> Unit ! FsError {
+		if blk < 2 || blk >= self.totalBlocks {
+			return .Err(NewFsError(.InvalidInput, "fs-bare: bad block ID out of usable range"))
+		}
+		if self.IsBadBlock(blk) {
+			return .Ok(.())
+		}
+		if self.badBlockCount >= MAX_BAD_BLOCKS {
+			return .Err(NewFsError(.NoSpace, "fs-bare: bad-block skip list is full"))
+		}
+		self.badBlocks[self.badBlockCount] = blk as U32
+		self.badBlockCount += 1
+		.Ok(.())
+	}
+
+	/// Allocates the next free, non-bad block >= 2 starting from `hint` (wrapping around).
+	pub fun AllocBlock(var self, hint: I64) -> I64 ! FsError {
+		let usable = self.totalBlocks - 2
+		if usable <= 0 {
+			return .Err(NewFsError(.NoSpace, "fs-bare: volume has no allocatable blocks"))
+		}
+		let startOff = if hint >= 2 && hint < self.totalBlocks {
+			hint - 2
+		} else {
+			0
+		}
+		var step: I64 = 0
+		for step < usable {
+			let blk = 2 + (startOff + step) % usable
+			if !self.IsAllocated(blk) && !self.IsBadBlock(blk) {
+				self.SetAllocated(blk, true)
+				return .Ok(blk)
+			}
+			step += 1
+		}
+		.Err(NewFsError(.NoSpace, "fs-bare: no free healthy blocks available"))
+	}
+
+	/// Counts currently free, healthy blocks >= 2.
+	pub fun FreeCount(self) -> I64 {
+		var free: I64 = 0
+		var blk: I64 = 2
+		for blk < self.totalBlocks {
+			if !self.IsAllocated(blk) && !self.IsBadBlock(blk) {
+				free += 1
+			}
+			blk += 1
+		}
+		free
+	}
+}
+
+/// Encodes `bm` into a 4 KiB metadata block and returns the full-block CRC32C.
+pub fun EncodeBitmapBlock(bm: BitmapState, generation: U64, dst: Slice[U8]) -> U32 ! FsError {
+	if dst.Len() != FS_BLOCK_SIZE {
+		return .Err(NewFsError(.InvalidInput, "fs-bare: bitmap buffer must be 4096 bytes"))
+	}
+	ZeroSlice(dst)
+	PutU32Le(dst, 0, MAGIC_BITMAP)
+	PutU32Le(dst, 4, FS_VERSION)
+	PutU64Le(dst, 8, generation)
+	PutU32Le(dst, 16, bm.totalBlocks as U32)
+	PutU32Le(dst, 20, bm.badBlockCount as U32)
+	var i: I64 = 0
+	for i < bm.badBlockCount && i < MAX_BAD_BLOCKS {
+		PutU32Le(dst, 32 + i * 4, bm.badBlocks[i])
+		i += 1
+	}
+	var b: I64 = 0
+	for b < BITMAP_BYTES {
+		dst[288 + b] = bm.bits[b]
+		b += 1
+	}
+	let innerCrc = Crc32c(dst[0..BLOCK_CRC_OFFSET])
+	PutU32Le(dst, BLOCK_CRC_OFFSET, innerCrc)
+	.Ok(Crc32c(dst))
+}
+
+/// Decodes and validates a 4 KiB bitmap + bad-block metadata block against `expectedCrc`.
+pub fun DecodeBitmapBlock(buf: Slice[U8], expectedCrc: U32, expectedTotal: I64) -> BitmapState ! FsError {
+	if buf.Len() != FS_BLOCK_SIZE {
+		return .Err(NewFsError(.InvalidInput, "fs-bare: bitmap buffer must be 4096 bytes"))
+	}
+	if Crc32c(buf) != expectedCrc {
+		return .Err(NewFsError(.Corrupt, "fs-bare: bitmap block CRC32C mismatch"))
+	}
+	if GetU32Le(buf, BLOCK_CRC_OFFSET) != Crc32c(buf[0..BLOCK_CRC_OFFSET]) {
+		return .Err(NewFsError(.Corrupt, "fs-bare: bitmap internal CRC32C mismatch"))
+	}
+	if GetU32Le(buf, 0) != MAGIC_BITMAP || GetU32Le(buf, 4) != FS_VERSION {
+		return .Err(NewFsError(.Corrupt, "fs-bare: invalid bitmap block magic/version"))
+	}
+	let total = GetU32Le(buf, 16) as I64
+	if total != expectedTotal {
+		return .Err(NewFsError(.Corrupt, "fs-bare: bitmap totalBlocks mismatch"))
+	}
+	let badCount = GetU32Le(buf, 20) as I64
+	if badCount < 0 || badCount > MAX_BAD_BLOCKS {
+		return .Err(NewFsError(.Corrupt, "fs-bare: bitmap badBlockCount out of range"))
+	}
+	var bm = BitmapState.New(total)
+	bm.badBlockCount = badCount
+	var i: I64 = 0
+	for i < badCount {
+		let bb = GetU32Le(buf, 32 + i * 4)
+		if bb < 2u32 || bb as I64 >= total {
+			return .Err(NewFsError(.Corrupt, "fs-bare: bad block entry out of range"))
+		}
+		bm.badBlocks[i] = bb
+		i += 1
+	}
+	var b: I64 = 0
+	for b < BITMAP_BYTES {
+		bm.bits[b] = buf[288 + b]
+		b += 1
+	}
+	bm.SetAllocated(0, true)
+	bm.SetAllocated(1, true)
+	.Ok(bm)
+}
+
+/// Fixed-size 128-byte on-disk inode entry supporting up to 12 direct 4 KiB blocks with per-block CRC32C.
+pub struct Inode {
+	pub id: U32
+	pub kind: InodeKind
+	pub blockCount: U8
+	pub flags: U16
+	pub size: U32
+	pub parentId: U32
+	pub generation: U64
+	pub blocks: Array[U32, 12]
+	pub blockCrcs: Array[U32, 12]
+}
+
+def Inode {
+	pub fun Empty() -> Inode {
+		Inode{
+			id: 0u32
+			kind: .Free
+			blockCount: 0u8
+			flags: 0u16
+			size: 0u32
+			parentId: 0u32
+			generation: 0u64
+			blocks: Array.Zero()
+			blockCrcs: Array.Zero()
+		}
+	}
+}
+
+/// Encodes one shard (`shard = 0` or `1`, 31 inodes) of `inodes` into `dst` and returns full-block CRC32C.
+pub fun EncodeInodeBlock(inodes: Slice[Inode], shard: I64, generation: U64, dst: Slice[U8]) -> U32 ! FsError {
+	if dst.Len() != FS_BLOCK_SIZE || (shard != 0 && shard != 1) {
+		return .Err(NewFsError(.InvalidInput, "fs-bare: invalid inode block arguments"))
+	}
+	if inodes.Len() < (shard + 1) * INODES_PER_BLOCK {
+		return .Err(NewFsError(.InvalidInput, "fs-bare: inode slice too small"))
+	}
+	ZeroSlice(dst)
+	PutU32Le(dst, 0, MAGIC_INODE)
+	PutU32Le(dst, 4, shard as U32)
+	PutU64Le(dst, 8, generation)
+	var slot: I64 = 0
+	for slot < INODES_PER_BLOCK {
+		let ino = inodes[shard * INODES_PER_BLOCK + slot]
+		let base = 32 + slot * 128
+		PutU32Le(dst, base, ino.id)
+		dst[base + 4] = ino.kind.ToU8()
+		dst[base + 5] = ino.blockCount
+		PutU16Le(dst, base + 6, ino.flags)
+		PutU32Le(dst, base + 8, ino.size)
+		PutU32Le(dst, base + 12, ino.parentId)
+		PutU64Le(dst, base + 16, ino.generation)
+		var b: I64 = 0
+		for b < MAX_FILE_BLOCKS {
+			PutU32Le(dst, base + 24 + b * 4, ino.blocks[b])
+			PutU32Le(dst, base + 72 + b * 4, ino.blockCrcs[b])
+			b += 1
+		}
+		slot += 1
+	}
+	let innerCrc = Crc32c(dst[0..BLOCK_CRC_OFFSET])
+	PutU32Le(dst, BLOCK_CRC_OFFSET, innerCrc)
+	.Ok(Crc32c(dst))
+}
+
+/// Decodes and validates one 4 KiB inode table shard into `dstInodes[shard*31 .. (shard+1)*31]`.
+pub fun DecodeInodeBlock(
+	buf: Slice[U8],
+	shard: I64,
+	expectedCrc: U32,
+	totalBlocks: I64,
+	dstInodes: Slice[Inode],
+) -> Unit ! FsError {
+	if buf.Len() != FS_BLOCK_SIZE || (shard != 0 && shard != 1) {
+		return .Err(NewFsError(.InvalidInput, "fs-bare: invalid inode decode arguments"))
+	}
+	if Crc32c(buf) != expectedCrc {
+		return .Err(NewFsError(.Corrupt, "fs-bare: inode block CRC32C mismatch"))
+	}
+	if GetU32Le(buf, BLOCK_CRC_OFFSET) != Crc32c(buf[0..BLOCK_CRC_OFFSET]) {
+		return .Err(NewFsError(.Corrupt, "fs-bare: inode block internal CRC32C mismatch"))
+	}
+	if GetU32Le(buf, 0) != MAGIC_INODE || GetU32Le(buf, 4) as I64 != shard {
+		return .Err(NewFsError(.Corrupt, "fs-bare: invalid inode block magic/shard"))
+	}
+	var slot: I64 = 0
+	for slot < INODES_PER_BLOCK {
+		let base = 32 + slot * 128
+		let kind = try InodeKind.FromU8(buf[base + 4])
+		let bc = buf[base + 5]
+		if bc as I64 > MAX_FILE_BLOCKS {
+			return .Err(NewFsError(.Corrupt, "fs-bare: inode blockCount exceeds MAX_FILE_BLOCKS"))
+		}
+		let sz = GetU32Le(buf, base + 8)
+		if sz as I64 > MAX_FILE_SIZE {
+			return .Err(NewFsError(.Corrupt, "fs-bare: inode size exceeds MAX_FILE_SIZE"))
+		}
+		var ino = Inode.Empty()
+		ino.id = GetU32Le(buf, base)
+		ino.kind = kind
+		ino.blockCount = bc
+		ino.flags = GetU16Le(buf, base + 6)
+		ino.size = sz
+		ino.parentId = GetU32Le(buf, base + 12)
+		ino.generation = GetU64Le(buf, base + 16)
+		var b: I64 = 0
+		for b < MAX_FILE_BLOCKS {
+			let blk = GetU32Le(buf, base + 24 + b * 4)
+			if b < bc as I64 && (blk < 2u32 || blk as I64 >= totalBlocks) {
+				return .Err(NewFsError(.Corrupt, "fs-bare: inode data block pointer out of range"))
+			}
+			ino.blocks[b] = blk
+			ino.blockCrcs[b] = GetU32Le(buf, base + 72 + b * 4)
+			b += 1
+		}
+		dstInodes[shard * INODES_PER_BLOCK + slot] = ino
+		slot += 1
+	}
+	.Ok(.())
+}
+
+/// Fixed-size 64-byte directory entry linking `(parentInode, name) -> childInode`.
+pub struct DirEntry {
+	pub parentInode: U32
+	pub childInode: U32
+	pub kind: InodeKind
+	pub nameLen: U8
+	pub name: Array[U8, 52]
+}
+
+def DirEntry {
+	pub fun Empty() -> DirEntry {
+		DirEntry{
+			parentInode: 0u32
+			childInode: 0u32
+			kind: .Free
+			nameLen: 0u8
+			name: Array.Zero()
+		}
+	}
+
+	/// Returns `true` if this entry is occupied and its name equals `other`.
+	pub fun NameEquals(self, other: Slice[U8]) -> Bool {
+		let n = self.nameLen as I64
+		if n != other.Len() {
+			return false
+		}
+		var i: I64 = 0
+		for i < n {
+			if self.name[i] != other[i] {
+				return false
+			}
+			i += 1
+		}
+		true
+	}
+}
+
+/// Encodes the directory entry table into a 4 KiB metadata block and returns full-block CRC32C.
+pub fun EncodeDirBlock(dirs: Slice[DirEntry], generation: U64, dst: Slice[U8]) -> U32 ! FsError {
+	if dst.Len() != FS_BLOCK_SIZE || dirs.Len() < MAX_DIR_ENTRIES {
+		return .Err(NewFsError(.InvalidInput, "fs-bare: invalid directory block arguments"))
+	}
+	ZeroSlice(dst)
+	PutU32Le(dst, 0, MAGIC_DIR)
+	PutU32Le(dst, 4, FS_VERSION)
+	PutU64Le(dst, 8, generation)
+	var liveCount: U32 = 0u32
+	var slot: I64 = 0
+	for slot < MAX_DIR_ENTRIES {
+		let ent = dirs[slot]
+		if ent.childInode != 0u32 {
+			liveCount += 1u32
+		}
+		let base = 32 + slot * 64
+		PutU32Le(dst, base, ent.parentInode)
+		PutU32Le(dst, base + 4, ent.childInode)
+		dst[base + 8] = ent.kind.ToU8()
+		dst[base + 9] = ent.nameLen
+		var k: I64 = 0
+		for k < MAX_NAME_LEN {
+			dst[base + 12 + k] = ent.name[k]
+			k += 1
+		}
+		slot += 1
+	}
+	PutU32Le(dst, 16, liveCount)
+	let innerCrc = Crc32c(dst[0..BLOCK_CRC_OFFSET])
+	PutU32Le(dst, BLOCK_CRC_OFFSET, innerCrc)
+	.Ok(Crc32c(dst))
+}
+
+/// Decodes and validates a 4 KiB directory table block into `dstDirs`.
+pub fun DecodeDirBlock(buf: Slice[U8], expectedCrc: U32, dstDirs: Slice[DirEntry]) -> Unit ! FsError {
+	if buf.Len() != FS_BLOCK_SIZE || dstDirs.Len() < MAX_DIR_ENTRIES {
+		return .Err(NewFsError(.InvalidInput, "fs-bare: invalid directory decode arguments"))
+	}
+	if Crc32c(buf) != expectedCrc {
+		return .Err(NewFsError(.Corrupt, "fs-bare: directory block CRC32C mismatch"))
+	}
+	if GetU32Le(buf, BLOCK_CRC_OFFSET) != Crc32c(buf[0..BLOCK_CRC_OFFSET]) {
+		return .Err(NewFsError(.Corrupt, "fs-bare: directory internal CRC32C mismatch"))
+	}
+	if GetU32Le(buf, 0) != MAGIC_DIR || GetU32Le(buf, 4) != FS_VERSION {
+		return .Err(NewFsError(.Corrupt, "fs-bare: invalid directory block magic/version"))
+	}
+	var slot: I64 = 0
+	for slot < MAX_DIR_ENTRIES {
+		let base = 32 + slot * 64
+		let kind = try InodeKind.FromU8(buf[base + 8])
+		let nLen = buf[base + 9]
+		if nLen as I64 > MAX_NAME_LEN {
+			return .Err(NewFsError(.Corrupt, "fs-bare: directory entry nameLen exceeds MAX_NAME_LEN"))
+		}
+		var ent = DirEntry.Empty()
+		ent.parentInode = GetU32Le(buf, base)
+		ent.childInode = GetU32Le(buf, base + 4)
+		ent.kind = kind
+		ent.nameLen = nLen
+		var k: I64 = 0
+		for k < MAX_NAME_LEN {
+			ent.name[k] = buf[base + 12 + k]
+			k += 1
+		}
+		dstDirs[slot] = ent
+		slot += 1
+	}
+	.Ok(.())
+}
+
+/// Metadata summary returned by `FsBare.Stat`.
+pub struct FileStat {
+	pub inodeId: U32
+	pub kind: InodeKind
+	pub size: U32
+	pub blockCount: U8
+	pub parentId: U32
+	pub generation: U64
+}
+
+/// Directory listing record populated by `FsBare.ListDir`.
+pub struct DirEntryInfo {
+	pub inodeId: U32
+	pub kind: InodeKind
+	pub nameLen: U8
+	pub name: Array[U8, 52]
+}
+
+def DirEntryInfo {
+	pub fun Empty() -> DirEntryInfo {
+		DirEntryInfo{
+			inodeId: 0u32
+			kind: .Free
+			nameLen: 0u8
+			name: Array.Zero()
+		}
+	}
+
+	/// Returns `true` if the entry name equals `expected`.
+	pub fun NameEquals(self, expected: Slice[U8]) -> Bool {
+		let n = self.nameLen as I64
+		if n != expected.Len() {
+			return false
+		}
+		var i: I64 = 0
+		for i < n {
+			if self.name[i] != expected[i] {
+				return false
+			}
+			i += 1
+		}
+		true
+	}
+}

@@ -1,0 +1,75 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun BenchZeroBuf(n: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push(0u8)
+		i += 1
+	}
+	out
+}
+
+fun BenchPattern4K() -> List[U8] {
+	let out = List[U8].WithCapacity(FS_BLOCK_SIZE)
+	var s: U32 = 0x13572468u32
+	var i: I64 = 0
+	for i < FS_BLOCK_SIZE {
+		s = s * 1664525u32 + 1013904223u32
+		out.Push(((s >> 16u32) & 0xFFu32) as U8)
+		i += 1
+	}
+	out
+}
+
+@Bench
+fun BenchFsBareCrc32cBlock(b: ^testing.Bench) {
+	let blk = BenchPattern4K()
+	let sl = blk.AsSlice()
+	b.SetBytes(FS_BLOCK_SIZE)
+	b.Iter { =>
+		let c = Crc32c(sl)
+		b.Keep(c)
+	}
+}
+
+struct BenchFsState {
+	fs: FsBare
+	dev: MemoryBlockDevice
+}
+
+@Bench
+fun BenchFsBareWriteRead4K(b: ^testing.Bench) {
+	let backing = BenchZeroBuf(32 * FS_BLOCK_SIZE)
+	var dev = match MemoryBlockDevice.New(backing.AsSlice(), FS_BLOCK_SIZE) {
+		.Ok(d) => d
+		.Err(e) => panic e.ToString()
+	}
+	var fs = match FsBare.Format(var dev) {
+		.Ok(f) => f
+		.Err(e) => panic e.ToString()
+	}
+	_ = match fs.CreateFile(var dev, b"/bench.bin") {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	let st = box BenchFsState{ fs: fs; dev: dev }
+	let payload = BenchPattern4K()
+	let readBuf = BenchZeroBuf(FS_BLOCK_SIZE)
+	let pSl = payload.AsSlice()
+	let rSl = readBuf.AsSlice()
+	b.SetBytes(FS_BLOCK_SIZE * 2)
+	b.Iter { =>
+		let wn = match (*st).fs.WriteFile(var (*st).dev, b"/bench.bin", 0, pSl) {
+			.Ok(n) => n
+			.Err(e) => panic e.ToString()
+		}
+		let rn = match (*st).fs.ReadFile((*st).dev, b"/bench.bin", 0, rSl) {
+			.Ok(n) => n
+			.Err(e) => panic e.ToString()
+		}
+		b.Keep(wn + rn + rSl[0] as I64)
+	}
+}

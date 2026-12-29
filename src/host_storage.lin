@@ -1,0 +1,121 @@
+//! Hosted filesystem adapter bridging `storage-kit.PageIo` and `storage-kit.FilePageIo`
+//! to `fs-bare`'s zero-GC `BlockDevice` trait.
+//!
+//! Isolated behind `@file:When(BuildTarget.HAS_FS)` so the core filesystem compiles cleanly
+//! under `--bare`, `aarch64-none --bare`, `riscv64-none --bare`, and `js-none`.
+
+@file:When(BuildTarget.HAS_FS)
+
+import storage_kit
+
+fun MapStorageErr(e: storage_kit.StorageError) -> FsError {
+	match e.kind {
+		.InvalidInput => NewFsError(.InvalidInput, e.ToString())
+		.OutOfRange => NewFsError(.OutOfRange, e.ToString())
+		.Corrupt => NewFsError(.Corrupt, e.ToString())
+		.NotFound => NewFsError(.NotFound, e.ToString())
+		_ => NewFsError(.Io, e.ToString())
+	}
+}
+
+/// Bridges any `storage_kit.PageIo` implementation (`FilePageIo`, `MemPageIo`, etc.)
+/// to `fs-bare`'s `BlockDevice` contract with a reusable read buffer.
+pub struct PageIoBlockDevice[P] {
+	io: P
+	blockCount: I64
+	readBuf: List[U8]
+}
+
+def[P] PageIoBlockDevice[P] where P: storage_kit.PageIo {
+	/// Wraps `io` as a fixed-capacity `BlockDevice` with `blockCount` blocks of `FS_BLOCK_SIZE`.
+	/// Extends the underlying `PageIo` to `blockCount` pages if it currently has fewer pages.
+	pub fun New(io: P, blockCount: I64) -> PageIoBlockDevice[P] ! FsError {
+		if io.PageSize() != FS_BLOCK_SIZE {
+			return .Err(NewFsError(.InvalidInput, "fs-bare: PageIo pageSize must equal 4096"))
+		}
+		if blockCount < MIN_VOLUME_BLOCKS || blockCount > MAX_VOLUME_BLOCKS {
+			return .Err(NewFsError(.InvalidInput, "fs-bare: blockCount out of supported volume range"))
+		}
+		if io.PageCount() < blockCount {
+			match io.Truncate(blockCount) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(MapStorageErr(e))
+			}
+		}
+		let buf = List[U8].WithCapacity(FS_BLOCK_SIZE)
+		var i: I64 = 0
+		for i < FS_BLOCK_SIZE {
+			buf.Push(0u8)
+			i += 1
+		}
+		.Ok(PageIoBlockDevice[P]{ io: io; blockCount: blockCount; readBuf: buf })
+	}
+
+	/// Closes the underlying `storage_kit.PageIo` handle idempotently.
+	pub fun Close(self) -> Unit ! FsError {
+		match self.io.Close() {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(MapStorageErr(e))
+		}
+	}
+}
+
+def[P] PageIoBlockDevice[P]: BlockDevice where P: storage_kit.PageIo {
+	pub fun BlockSize(self) -> I64 {
+		FS_BLOCK_SIZE
+	}
+
+	pub fun BlockCount(self) -> I64 {
+		self.blockCount
+	}
+
+	pub fun ReadBlock(self, blockId: I64, dst: Slice[U8]) -> Unit ! FsError {
+		if blockId < 0 || blockId >= self.blockCount {
+			return .Err(NewFsError(.OutOfRange, "fs-bare: PageIo read blockId out of range"))
+		}
+		if dst.Len() != FS_BLOCK_SIZE {
+			return .Err(NewFsError(.InvalidInput, "fs-bare: PageIo read dst length != 4096"))
+		}
+		match self.io.ReadPageInto(blockId, self.readBuf) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(MapStorageErr(e))
+		}
+		CopyBytes(dst, 0, self.readBuf.AsSlice(), 0, FS_BLOCK_SIZE)
+	}
+
+	pub fun WriteBlock(var self, blockId: I64, src: Slice[U8]) -> Unit ! FsError {
+		if blockId < 0 || blockId >= self.blockCount {
+			return .Err(NewFsError(.OutOfRange, "fs-bare: PageIo write blockId out of range"))
+		}
+		if src.Len() != FS_BLOCK_SIZE {
+			return .Err(NewFsError(.InvalidInput, "fs-bare: PageIo write src length != 4096"))
+		}
+		match self.io.WritePage(blockId, src) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(MapStorageErr(e))
+		}
+	}
+
+	pub fun Sync(var self) -> Unit ! FsError {
+		match self.io.Sync() {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(MapStorageErr(e))
+		}
+	}
+}
+
+/// Opens or creates a host disk image file via `storage_kit.FilePageIo` and wraps it
+/// as a `BlockDevice` of `blockCount` 4 KiB blocks.
+pub fun OpenHostFileBlockDevice(path: String, blockCount: I64) -> PageIoBlockDevice[storage_kit.FilePageIo] ! FsError {
+	let fileIo = match storage_kit.FilePageIo.Open(path, FS_BLOCK_SIZE) {
+		.Ok(io) => io
+		.Err(e) => return .Err(MapStorageErr(e))
+	}
+	match PageIoBlockDevice[storage_kit.FilePageIo].New(fileIo, blockCount) {
+		.Ok(dev) => .Ok(dev)
+		.Err(err) => {
+			_ = fileIo.Close()
+			.Err(err)
+		}
+	}
+}

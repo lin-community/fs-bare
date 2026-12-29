@@ -1,0 +1,177 @@
+//! Zero-dependency `@NoGC` `BlockDevice` DIP trait and deterministic fault-injecting
+//! `MemoryBlockDevice` (usable in `--bare` freestanding environments with caller-provided buffers).
+@file:NoGC
+
+/// Fixed filesystem block size in bytes (4 KiB, aligned with `storage-kit.PAGE_SIZE_4K`).
+pub const FS_BLOCK_SIZE: I64 = 4096
+
+/// Zero-dependency bare-metal block storage DIP contract.
+pub trait BlockDevice {
+	/// Returns the fixed block size in bytes (must be `FS_BLOCK_SIZE = 4096` for `FsBare`).
+	pub fun BlockSize(self) -> I64
+
+	/// Returns the total number of addressable blocks on this device.
+	pub fun BlockCount(self) -> I64
+
+	/// Reads block `blockId` into `dst` (`dst.Len() == BlockSize()`).
+	pub fun ReadBlock(self, blockId: I64, dst: Slice[U8]) -> Unit ! FsError
+
+	/// Writes `src` (`src.Len() == BlockSize()`) to block `blockId`.
+	pub fun WriteBlock(var self, blockId: I64, src: Slice[U8]) -> Unit ! FsError
+
+	/// Flushes prior writes to durable storage (power-loss ordering barrier).
+	pub fun Sync(var self) -> Unit ! FsError
+}
+
+/// Deterministic zero-GC in-memory `BlockDevice` backed by a caller-provided `Slice[U8]`.
+/// Supports power-loss fault injection (`FailAfterNWrites`, `FailAfterNWritesTorn`, `FailNextSync`)
+/// and bit-flip corruption injection (`CorruptByte`) for exhaustive crash-recovery testing.
+pub struct MemoryBlockDevice {
+	backing: Slice[U8]
+	blockSize: I64
+	blockCount: I64
+	writesRemaining: I64
+	tornBytes: I64
+	failNextSync: Bool
+	readCount: I64
+	writeCount: I64
+	syncCount: I64
+}
+
+def MemoryBlockDevice {
+	/// Creates a `MemoryBlockDevice` over `backing` with the specified `blockSize`.
+	/// `backing.Len()` must be a positive multiple of `blockSize`, and `blockSize` must be
+	/// a power of two in `[512, 65536]`.
+	pub fun New(backing: Slice[U8], blockSize: I64) -> MemoryBlockDevice ! FsError {
+		if blockSize < 512 || blockSize > 65536 || (blockSize & blockSize - 1) != 0 {
+			return .Err(NewFsError(.InvalidInput, "fs-bare: invalid block size"))
+		}
+		let totalBytes = backing.Len()
+		if totalBytes <= 0 || totalBytes % blockSize != 0 {
+			return .Err(NewFsError(.InvalidInput, "fs-bare: backing buffer length not aligned to blockSize"))
+		}
+		.Ok(MemoryBlockDevice{
+			backing: backing
+			blockSize: blockSize
+			blockCount: totalBytes / blockSize
+			writesRemaining: -1
+			tornBytes: -1
+			failNextSync: false
+			readCount: 0
+			writeCount: 0
+			syncCount: 0
+		})
+	}
+
+	/// Injects a simulated power loss after `n` successful block writes (`n >= 0`).
+	/// The `(n + 1)`-th write fails with `FsErrorKind.Io` without modifying the target block.
+	pub fun FailAfterNWrites(var self, n: I64) {
+		self.writesRemaining = if n < 0 { -1 } else { n }
+		self.tornBytes = -1
+	}
+
+	/// Injects a simulated torn power loss after `n` successful writes: the `(n + 1)`-th write
+	/// writes only `partialBytes` (`0 <= partialBytes < blockSize`) before failing with `FsErrorKind.Io`.
+	pub fun FailAfterNWritesTorn(var self, n: I64, partialBytes: I64) {
+		self.writesRemaining = if n < 0 { -1 } else { n }
+		self.tornBytes = if partialBytes < 0 { 0 } else { partialBytes }
+	}
+
+	/// Injects a one-shot `FsErrorKind.Io` failure on the next `Sync` call.
+	pub fun FailNextSync(var self) {
+		self.failNextSync = true
+	}
+
+	/// Clears all pending write/sync fault injectors.
+	pub fun ClearFaults(var self) {
+		self.writesRemaining = -1
+		self.tornBytes = -1
+		self.failNextSync = false
+	}
+
+	/// XOR-corrupts a single byte at `(blockId, offset)` to test CRC32C detection.
+	pub fun CorruptByte(var self, blockId: I64, offset: I64, xorMask: U8) -> Unit ! FsError {
+		if blockId < 0 || blockId >= self.blockCount {
+			return .Err(NewFsError(.OutOfRange, "fs-bare: corrupt blockId out of range"))
+		}
+		if offset < 0 || offset >= self.blockSize {
+			return .Err(NewFsError(.OutOfRange, "fs-bare: corrupt offset out of range"))
+		}
+		let pos = blockId * self.blockSize + offset
+		self.backing[pos] = self.backing[pos] ^ xorMask
+		.Ok(.())
+	}
+
+	/// Returns total successful `WriteBlock` calls executed on this device.
+	pub fun WriteCount(self) -> I64 {
+		self.writeCount
+	}
+
+	/// Returns total successful `Sync` calls executed on this device.
+	pub fun SyncCount(self) -> I64 {
+		self.syncCount
+	}
+
+	/// Returns the underlying backing byte slice.
+	pub fun RawBacking(self) -> Slice[U8] {
+		self.backing
+	}
+}
+
+def MemoryBlockDevice: BlockDevice {
+	pub fun BlockSize(self) -> I64 {
+		self.blockSize
+	}
+
+	pub fun BlockCount(self) -> I64 {
+		self.blockCount
+	}
+
+	pub fun ReadBlock(self, blockId: I64, dst: Slice[U8]) -> Unit ! FsError {
+		if blockId < 0 || blockId >= self.blockCount {
+			return .Err(NewFsError(.OutOfRange, "fs-bare: read blockId out of range"))
+		}
+		if dst.Len() != self.blockSize {
+			return .Err(NewFsError(.InvalidInput, "fs-bare: read dst length != blockSize"))
+		}
+		let off = blockId * self.blockSize
+		CopyBytes(dst, 0, self.backing, off, self.blockSize)
+	}
+
+	pub fun WriteBlock(var self, blockId: I64, src: Slice[U8]) -> Unit ! FsError {
+		if blockId < 0 || blockId >= self.blockCount {
+			return .Err(NewFsError(.OutOfRange, "fs-bare: write blockId out of range"))
+		}
+		if src.Len() != self.blockSize {
+			return .Err(NewFsError(.InvalidInput, "fs-bare: write src length != blockSize"))
+		}
+		let off = blockId * self.blockSize
+		if self.writesRemaining == 0 {
+			let partial = self.tornBytes
+			if partial > 0 {
+				let limit = if partial >= self.blockSize {
+					self.blockSize - 1
+				} else {
+					partial
+				}
+				_ = CopyBytes(self.backing, off, src, 0, limit)
+			}
+			return .Err(NewFsError(.Io, "fs-bare: injected power-loss write failure"))
+		}
+		if self.writesRemaining > 0 {
+			self.writesRemaining -= 1
+		}
+		try CopyBytes(self.backing, off, src, 0, self.blockSize)
+		self.writeCount += 1
+		.Ok(.())
+	}
+
+	pub fun Sync(var self) -> Unit ! FsError {
+		if self.failNextSync {
+			self.failNextSync = false
+			return .Err(NewFsError(.Io, "fs-bare: injected sync failure"))
+		}
+		self.syncCount += 1
+		.Ok(.())
+	}
+}

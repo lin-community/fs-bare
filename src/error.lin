@@ -1,0 +1,200 @@
+//! Structured error types and overflow-safe little-endian wire helpers for `fs-bare`.
+@file:NoGC
+
+/// Categorized error kinds for bare-metal block filesystem operations.
+pub enum FsErrorKind {
+	InvalidInput
+	OutOfRange
+	Io
+	Corrupt
+	NotFound
+	AlreadyExists
+	NotEmpty
+	NotDir
+	IsDir
+	NoSpace
+	NameTooLong
+	FileTooLarge
+	NotMounted
+	BadBlock
+}
+
+def FsErrorKind: Eq, ToString {
+	pub fun Eq(self, other: FsErrorKind) -> Bool {
+		match self {
+			.InvalidInput => match other {
+				.InvalidInput => true
+				_ => false
+			}
+			.OutOfRange => match other {
+				.OutOfRange => true
+				_ => false
+			}
+			.Io => match other {
+				.Io => true
+				_ => false
+			}
+			.Corrupt => match other {
+				.Corrupt => true
+				_ => false
+			}
+			.NotFound => match other {
+				.NotFound => true
+				_ => false
+			}
+			.AlreadyExists => match other {
+				.AlreadyExists => true
+				_ => false
+			}
+			.NotEmpty => match other {
+				.NotEmpty => true
+				_ => false
+			}
+			.NotDir => match other {
+				.NotDir => true
+				_ => false
+			}
+			.IsDir => match other {
+				.IsDir => true
+				_ => false
+			}
+			.NoSpace => match other {
+				.NoSpace => true
+				_ => false
+			}
+			.NameTooLong => match other {
+				.NameTooLong => true
+				_ => false
+			}
+			.FileTooLarge => match other {
+				.FileTooLarge => true
+				_ => false
+			}
+			.NotMounted => match other {
+				.NotMounted => true
+				_ => false
+			}
+			.BadBlock => match other {
+				.BadBlock => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidInput => "invalid_input"
+			.OutOfRange => "out_of_range"
+			.Io => "io"
+			.Corrupt => "corrupt"
+			.NotFound => "not_found"
+			.AlreadyExists => "already_exists"
+			.NotEmpty => "not_empty"
+			.NotDir => "not_dir"
+			.IsDir => "is_dir"
+			.NoSpace => "no_space"
+			.NameTooLong => "name_too_long"
+			.FileTooLarge => "file_too_large"
+			.NotMounted => "not_mounted"
+			.BadBlock => "bad_block"
+		}
+	}
+}
+
+/// Structured error returned by `fs-bare` operations.
+pub struct FsError {
+	pub kind: FsErrorKind
+	pub message: String
+}
+
+def FsError: ToString {
+	pub fun ToString(self) -> String {
+		self.message
+	}
+}
+
+/// Constructs an `FsError` with the given kind and static diagnostic message.
+@Inline
+pub fun NewFsError(kind: FsErrorKind, message: String) -> FsError {
+	FsError{ kind: kind; message: message }
+}
+
+/// Overflow-safe bounds check verifying `[off .. off + need)` fits inside `[0 .. totalLen)`.
+@Inline
+pub fun HasBytes(totalLen: I64, off: I64, need: I64) -> Bool {
+	if off < 0 || need < 0 || totalLen < off {
+		return false
+	}
+	totalLen - off >= need
+}
+
+/// Reads an unsigned 16-bit little-endian integer at `off`.
+@Inline
+pub fun GetU16Le(buf: Slice[U8], off: I64) -> U16 {
+	(buf[off] as U16) | ((buf[off + 1] as U16) << 8u16)
+}
+
+/// Reads an unsigned 32-bit little-endian integer at `off`.
+@Inline
+pub fun GetU32Le(buf: Slice[U8], off: I64) -> U32 {
+	(buf[off] as U32) | ((buf[off + 1] as U32) << 8u32) | ((buf[off + 2] as U32) << 16u32) |
+		((buf[off + 3] as U32) << 24u32)
+}
+
+/// Reads an unsigned 64-bit little-endian integer at `off`.
+@Inline
+pub fun GetU64Le(buf: Slice[U8], off: I64) -> U64 {
+	let lo = GetU32Le(buf, off) as U64
+	let hi = GetU32Le(buf, off + 4) as U64
+	lo | (hi << 32u64)
+}
+
+/// Writes an unsigned 16-bit little-endian integer at `off`.
+@Inline
+pub fun PutU16Le(dst: Slice[U8], off: I64, v: U16) {
+	dst[off] = (v & 0xFFu16) as U8
+	dst[off + 1] = ((v >> 8u16) & 0xFFu16) as U8
+}
+
+/// Writes an unsigned 32-bit little-endian integer at `off`.
+@Inline
+pub fun PutU32Le(dst: Slice[U8], off: I64, v: U32) {
+	dst[off] = (v & 0xFFu32) as U8
+	dst[off + 1] = ((v >> 8u32) & 0xFFu32) as U8
+	dst[off + 2] = ((v >> 16u32) & 0xFFu32) as U8
+	dst[off + 3] = ((v >> 24u32) & 0xFFu32) as U8
+}
+
+/// Writes an unsigned 64-bit little-endian integer at `off`.
+@Inline
+pub fun PutU64Le(dst: Slice[U8], off: I64, v: U64) {
+	PutU32Le(dst, off, (v & 0xFFFFFFFFu64) as U32)
+	PutU32Le(dst, off + 4, ((v >> 32u64) & 0xFFFFFFFFu64) as U32)
+}
+
+/// Zero-fills `dst[0..dst.Len()]`.
+@Inline
+pub fun ZeroSlice(dst: Slice[U8]) {
+	let n = dst.Len()
+	var i: I64 = 0
+	for i < n {
+		dst[i] = 0u8
+		i += 1
+	}
+}
+
+/// Copies `n` bytes from `src[srcOff..srcOff+n]` into `dst[dstOff..dstOff+n]` with bounds checking.
+pub fun CopyBytes(dst: Slice[U8], dstOff: I64, src: Slice[U8], srcOff: I64, n: I64) -> Unit ! FsError {
+	if n == 0 {
+		return .Ok(.())
+	}
+	if !HasBytes(dst.Len(), dstOff, n) || !HasBytes(src.Len(), srcOff, n) {
+		return .Err(NewFsError(.OutOfRange, "fs-bare: byte copy out of bounds"))
+	}
+	var i: I64 = 0
+	for i < n {
+		dst[dstOff + i] = src[srcOff + i]
+		i += 1
+	}
+	.Ok(.())
+}

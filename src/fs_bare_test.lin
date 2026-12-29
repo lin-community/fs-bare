@@ -1,0 +1,664 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+import storage_kit
+
+fun MakeZeroList(n: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push(0u8)
+		i += 1
+	}
+	out
+}
+
+fun MakePattern(n: I64, seed: U64) -> List[U8] {
+	let out = List[U8].WithCapacity(n)
+	var s = seed ^ 0x9E3779B97F4A7C15u64
+	var i: I64 = 0
+	for i < n {
+		s = s ^ (s << 13u64)
+		s = s ^ (s >> 7u64)
+		s = s ^ (s << 17u64)
+		out.Push((s & 0xFFu64) as U8)
+		i += 1
+	}
+	out
+}
+
+fun CloneList(src: List[U8]) -> List[U8] {
+	let out = List[U8].WithCapacity(src.Len())
+	out.AppendSlice(src.AsSlice())
+	out
+}
+
+fun SlicesEq(a: Slice[U8], b: Slice[U8]) -> Bool {
+	if a.Len() != b.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < a.Len() {
+		if a[i] != b[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+@Test
+fun TestCrc32cRfc3720Vectors(t: ^testing.Test) {
+	t.Equal(Crc32c(b""), 0u32)
+	t.Equal(Crc32c(b"123456789"), 0xE3069283u32)
+	let pat = MakePattern(4096, 0x12345678u64)
+	let c1 = Crc32c(pat.AsSlice())
+	// Incremental update must match single-shot CRC32C.
+	let c2 = Crc32cUpdate(Crc32c(pat.AsSlice()[0..137]), pat.AsSlice()[137..4096])
+	t.Equal(c1, c2)
+	// Cross-check against storage_kit.Crc32c reference implementation.
+	t.Equal(c1, storage_kit.Crc32c(pat.AsSlice()))
+}
+
+@Test
+fun TestFormatMountDirTreeAndFileLifecycle(t: ^testing.Test) {
+	let backing = MakeZeroList(64 * FS_BLOCK_SIZE)
+	var dev = match MemoryBlockDevice.New(backing.AsSlice(), FS_BLOCK_SIZE) {
+		.Ok(d) => d
+		.Err(e) => panic e.ToString()
+	}
+
+	var fs = match FsBare.Format(var dev) {
+		.Ok(f) => f
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(fs.Generation(), 1u64)
+	t.Equal(fs.ActiveSlot(), 0u32)
+	t.Equal(fs.FreeBlockCount(), 64 - 2 - 4)
+
+	// Nested directory tree: /a, /a/b, /a/b/hello.txt
+	_ = match fs.Mkdir(var dev, b"/a") {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(fs.Generation(), 2u64)
+	t.Equal(fs.ActiveSlot(), 1u32)
+
+	_ = match fs.Mkdir(var dev, b"/a/b") {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(fs.ActiveSlot(), 0u32)
+
+	_ = match fs.CreateFile(var dev, b"/a/b/hello.txt") {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+
+	// Multi-block write (9000 bytes -> 3 blocks) + readback.
+	let data = MakePattern(9000, 0xCAFEBABEu64)
+	let wn = match fs.WriteFile(var dev, b"/a/b/hello.txt", 0, data.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(wn, 9000)
+
+	let st = match fs.Stat(b"/a/b/hello.txt") {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(st.kind, InodeKind.File)
+	t.Equal(st.size, 9000u32)
+	t.Equal(st.blockCount, 3u8)
+
+	// Remount from scratch and verify readback.
+	var fs2 = match FsBare.Mount(dev) {
+		.Ok(f) => f
+		.Err(e) => panic e.ToString()
+	}
+	let rdBuf = MakeZeroList(9000)
+	let rn = match fs2.ReadFile(dev, b"/a/b/hello.txt", 0, rdBuf.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(rn, 9000)
+	t.Assert(SlicesEq(rdBuf.AsSlice(), data.AsSlice()))
+
+	// Partial middle overwrite across block boundary (4090..4110).
+	let patch = b"0123456789ABCDEFGHIJ"
+	_ = match fs2.WriteFile(var dev, b"/a/b/hello.txt", 4090, patch) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	let verifyPatch = MakeZeroList(20)
+	let pn = match fs2.ReadFile(dev, b"/a/b/hello.txt", 4090, verifyPatch.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(pn, 20)
+	t.Assert(SlicesEq(verifyPatch.AsSlice(), patch))
+
+	// Truncate shrink -> grow must zero-fill newly exposed tail bytes.
+	match fs2.Truncate(var dev, b"/a/b/hello.txt", 100) {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+	match fs2.Truncate(var dev, b"/a/b/hello.txt", 5000) {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+	let tailBuf = MakeZeroList(4900)
+	let tn = match fs2.ReadFile(dev, b"/a/b/hello.txt", 100, tailBuf.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(tn, 4900)
+	var zi: I64 = 0
+	for zi < 4900 {
+		t.Equal(tailBuf[zi], 0u8)
+		zi += 1
+	}
+
+	// ListDir on /a/b.
+	let entries: Array[DirEntryInfo, 8] = Array.Zero()
+	let cnt = match fs2.ListDir(b"/a/b", entries.AsSlice()) {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(cnt, 1)
+	t.Assert(entries[0].NameEquals(b"hello.txt"))
+
+	// Unlinking non-empty directory must fail with NotEmpty.
+	match fs2.Unlink(var dev, b"/a/b") {
+		.Ok(_) => panic "expected NotEmpty"
+		.Err(e) => t.Equal(e.kind, FsErrorKind.NotEmpty)
+	}
+
+	// Unlink file then empty dirs -> free block count returns to baseline!
+	match fs2.Unlink(var dev, b"/a/b/hello.txt") {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+	match fs2.Unlink(var dev, b"/a/b") {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+	match fs2.Unlink(var dev, b"/a") {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(fs2.FreeBlockCount(), 64 - 2 - 4)
+
+	// Invalid path components must be rejected.
+	match fs2.CreateFile(var dev, b"/../escape") {
+		.Ok(_) => panic "expected InvalidInput"
+		.Err(e) => t.Equal(e.kind, FsErrorKind.InvalidInput)
+	}
+	match fs2.CreateFile(var dev, b"relative.txt") {
+		.Ok(_) => panic "expected InvalidInput"
+		.Err(e) => t.Equal(e.kind, FsErrorKind.InvalidInput)
+	}
+}
+
+@Test
+fun TestBadBlockSkipListAndCorruptionFallback(t: ^testing.Test) {
+	let backing = MakeZeroList(48 * FS_BLOCK_SIZE)
+	var dev = match MemoryBlockDevice.New(backing.AsSlice(), FS_BLOCK_SIZE) {
+		.Ok(d) => d
+		.Err(e) => panic e.ToString()
+	}
+	var fs = match FsBare.Format(var dev) {
+		.Ok(f) => f
+		.Err(e) => panic e.ToString()
+	}
+
+	// Mark blocks 20..25 as bad and verify they persist and are never allocated.
+	var b: I64 = 20
+	for b <= 25 {
+		match fs.MarkBadBlock(var dev, b) {
+			.Ok(_) => {}
+			.Err(e) => panic e.ToString()
+		}
+		b += 1
+	}
+	t.Equal(fs.BadBlockCount(), 6)
+	t.Assert(fs.IsBadBlock(22))
+
+	_ = match fs.CreateFile(var dev, b"/f1") {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	let payload = MakePattern(16384, 0x55AA55AAu64)
+	_ = match fs.WriteFile(var dev, b"/f1", 0, payload.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+
+	// Remount and verify bad blocks persisted and no file block used 20..25.
+	var fs2 = match FsBare.Mount(dev) {
+		.Ok(f) => f
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(fs2.BadBlockCount(), 6)
+	t.Assert(fs2.IsBadBlock(20))
+	t.Assert(fs2.IsBadBlock(25))
+
+	// Write a second version of /f1 so both superblock slots hold valid states (gen G-1 and G).
+	let genBefore = fs2.Generation()
+	let payload2 = MakePattern(4096, 0x99887766u64)
+	_ = match fs2.WriteFile(var dev, b"/f1", 0, payload2.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	let activeSlot = fs2.ActiveSlot() as I64
+
+	// Corrupt the newer superblock slot -> Mount must fall back cleanly to the older valid slot!
+	match dev.CorruptByte(activeSlot, 100, 0xFFu8) {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+	let recovered = match FsBare.Mount(dev) {
+		.Ok(f) => f
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(recovered.Generation(), genBefore)
+	let checkBuf = MakeZeroList(16384)
+	let rn = match recovered.ReadFile(dev, b"/f1", 0, checkBuf.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(rn, 16384)
+	t.Assert(SlicesEq(checkBuf.AsSlice(), payload.AsSlice()))
+
+	// Corrupting BOTH superblocks must fail Mount with Corrupt.
+	let otherSlot = if activeSlot == 0 { 1 } else { 0 }
+	match dev.CorruptByte(otherSlot, 200, 0x01u8) {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+	match FsBare.Mount(dev) {
+		.Ok(_) => panic "expected Corrupt when both superblocks damaged"
+		.Err(e) => t.Equal(e.kind, FsErrorKind.Corrupt)
+	}
+}
+
+@Test
+fun TestDataBlockBitFlipDetection(t: ^testing.Test) {
+	let backing = MakeZeroList(32 * FS_BLOCK_SIZE)
+	var dev = match MemoryBlockDevice.New(backing.AsSlice(), FS_BLOCK_SIZE) {
+		.Ok(d) => d
+		.Err(e) => panic e.ToString()
+	}
+	var fs = match FsBare.Format(var dev) {
+		.Ok(f) => f
+		.Err(e) => panic e.ToString()
+	}
+	_ = match fs.CreateFile(var dev, b"/secret.bin") {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	let body = MakePattern(4096, 0x11223344u64)
+	_ = match fs.WriteFile(var dev, b"/secret.bin", 0, body.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+
+	// Find the allocated data block by corrupting each non-metadata block in a clone until ReadFile catches Corrupt.
+	var caught = false
+	var blk: I64 = 2
+	for blk < 32 {
+		let clone = CloneList(backing)
+		var cdev = match MemoryBlockDevice.New(clone.AsSlice(), FS_BLOCK_SIZE) {
+			.Ok(d) => d
+			.Err(e) => panic e.ToString()
+		}
+		match cdev.CorruptByte(blk, 123, 0x40u8) {
+			.Ok(_) => {}
+			.Err(e) => panic e.ToString()
+		}
+		let out = MakeZeroList(4096)
+		match fs.ReadFile(cdev, b"/secret.bin", 0, out.AsSlice()) {
+			.Ok(_) => {}
+			.Err(e) => {
+				if e.kind == .Corrupt {
+					caught = true
+					break
+				}
+			}
+		}
+		blk += 1
+	}
+	t.Assert(caught)
+}
+
+struct ModelSlot {
+	exists: Bool
+	data: List[U8]
+}
+
+fun CloneModel(m: List[ModelSlot]) -> List[ModelSlot] {
+	let out: List[ModelSlot] = []
+	var i: I64 = 0
+	for i < m.Len() {
+		out.Push(ModelSlot{ exists: m[i].exists; data: CloneList(m[i].data) })
+		i += 1
+	}
+	out
+}
+
+fun PathForIdx(idx: I64) -> List[U8] {
+	let out: List[U8] = [b'/', b'f', (b'0' as I64 + idx) as U8]
+	out
+}
+
+fun VerifyFsMatchesModel(fs: FsBare, dev: MemoryBlockDevice, model: List[ModelSlot]) -> Bool {
+	var i: I64 = 0
+	for i < model.Len() {
+		let p = PathForIdx(i)
+		let expected = model[i]
+		match fs.Stat(p.AsSlice()) {
+			.Ok(st) => {
+				if !expected.exists || st.kind != .File || st.size as I64 != expected.data.Len() {
+					return false
+				}
+				if expected.data.Len() > 0 {
+					let buf = MakeZeroList(expected.data.Len())
+					match fs.ReadFile(dev, p.AsSlice(), 0, buf.AsSlice()) {
+						.Ok(n) => {
+							if n != expected.data.Len() || !SlicesEq(buf.AsSlice(), expected.data.AsSlice()) {
+								return false
+							}
+						}
+						.Err(_) => return false
+					}
+				}
+			}
+			.Err(_) => {
+				if expected.exists {
+					return false
+				}
+			}
+		}
+		i += 1
+	}
+	true
+}
+
+/// 1,000 randomized power-loss crash-recovery rounds verifying 100% atomic superblock
+/// recovery, zero metadata corruption, and CRC32C bit-flip detection.
+@Test
+fun TestCrashRecovery1000Rounds(t: ^testing.Test) {
+	let numBlocks: I64 = 96
+	let backing = MakeZeroList(numBlocks * FS_BLOCK_SIZE)
+	var dev = match MemoryBlockDevice.New(backing.AsSlice(), FS_BLOCK_SIZE) {
+		.Ok(d) => d
+		.Err(e) => panic e.ToString()
+	}
+	var fs = match FsBare.Format(var dev) {
+		.Ok(f) => f
+		.Err(e) => panic e.ToString()
+	}
+
+	let numFiles: I64 = 8
+	var model: List[ModelSlot] = []
+	var initIdx: I64 = 0
+	for initIdx < numFiles {
+		model.Push(ModelSlot{ exists: false; data: [] })
+		initIdx += 1
+	}
+
+	var rng: U64 = 0xD1B54A32D192ED03u64
+	var committedRounds: I64 = 0
+	var rolledBackRounds: I64 = 0
+	var crcFallbackChecks: I64 = 0
+	var crcDoubleCorruptChecks: I64 = 0
+	var consecutiveCleanCommits: I64 = 0
+
+	var round: I64 = 0
+	for round < 1000 {
+		rng = rng ^ (rng << 13u64)
+		rng = rng ^ (rng >> 7u64)
+		rng = rng ^ (rng << 17u64)
+
+		let fileIdx = (rng % numFiles as U64) as I64
+		let opSel = ((rng >> 8u64) % 10u64) as I64
+		let crashMode = ((rng >> 16u64) % 5u64) as I64
+		let failAfter = ((rng >> 24u64) % 6u64) as I64
+		let tornPartial = ((rng >> 32u64) % 4095u64) as I64 + 1
+
+		let path = PathForIdx(fileIdx)
+		let prevModel = CloneModel(model)
+		let nextModel = CloneModel(model)
+		let prevGen = fs.Generation()
+
+		// Arm deterministic power-loss fault injection on 60% of rounds.
+		dev.ClearFaults()
+		if crashMode == 0 {
+			dev.FailAfterNWrites(failAfter)
+		} else if crashMode == 1 {
+			dev.FailAfterNWritesTorn(failAfter, tornPartial)
+		} else if crashMode == 2 {
+			dev.FailNextSync()
+		}
+
+		var opAttempted = false
+		if !prevModel[fileIdx].exists {
+			opAttempted = true
+			nextModel[fileIdx].exists = true
+			nextModel[fileIdx].data = []
+			_ = fs.CreateFile(var dev, path.AsSlice())
+		} else if opSel < 5 {
+			// Write random slice (1..5000 bytes) at random offset (0..2048).
+			opAttempted = true
+			let off = ((rng >> 40u64) % 2048u64) as I64
+			let wLen = ((rng >> 48u64) % 5000u64) as I64 + 1
+			let payload = MakePattern(wLen, rng ^ (round as U64))
+			let newEnd = off + wLen
+			let cur = nextModel[fileIdx].data
+			if newEnd > cur.Len() {
+				var g = cur.Len()
+				for g < newEnd {
+					cur.Push(0u8)
+					g += 1
+				}
+			}
+			var k: I64 = 0
+			for k < wLen {
+				cur[off + k] = payload[k]
+				k += 1
+			}
+			_ = fs.WriteFile(var dev, path.AsSlice(), off, payload.AsSlice())
+		} else if opSel < 8 {
+			// Truncate to random size (0..5000).
+			opAttempted = true
+			let newSz = ((rng >> 40u64) % 5000u64) as I64
+			let cur = nextModel[fileIdx].data
+			let resized = List[U8].WithCapacity(newSz)
+			var k: I64 = 0
+			for k < newSz {
+				if k < cur.Len() {
+					resized.Push(cur[k])
+				} else {
+					resized.Push(0u8)
+				}
+				k += 1
+			}
+			nextModel[fileIdx].data = resized
+			_ = fs.Truncate(var dev, path.AsSlice(), newSz)
+		} else {
+			// Unlink file.
+			opAttempted = true
+			nextModel[fileIdx].exists = false
+			nextModel[fileIdx].data = []
+			_ = fs.Unlink(var dev, path.AsSlice())
+		}
+
+		// Simulate reboot: clear faults and remount completely from raw backing bytes!
+		dev.ClearFaults()
+		let recovered = match FsBare.Mount(dev) {
+			.Ok(f) => f
+			.Err(e) => panic ("Mount failed after crash on round: " + e.ToString())
+		}
+
+		if opAttempted {
+			let matchesNext = VerifyFsMatchesModel(recovered, dev, nextModel)
+			let matchesPrev = VerifyFsMatchesModel(recovered, dev, prevModel)
+			t.Assert(matchesNext || matchesPrev)
+			if recovered.Generation() > prevGen {
+				t.Assert(matchesNext)
+				model = nextModel
+				committedRounds += 1
+				consecutiveCleanCommits += 1
+			} else {
+				t.Assert(matchesPrev)
+				model = prevModel
+				rolledBackRounds += 1
+				consecutiveCleanCommits = 0
+			}
+		}
+		fs = recovered
+
+		// Verify free block accounting has zero leaks!
+		var expectedDataBlocks: I64 = 0
+		var fi: I64 = 0
+		for fi < numFiles {
+			if model[fi].exists && model[fi].data.Len() > 0 {
+				expectedDataBlocks += (model[fi].data.Len() + FS_BLOCK_SIZE - 1) / FS_BLOCK_SIZE
+			}
+			fi += 1
+		}
+		let expectedFree = numBlocks - 2 - 4 - fs.BadBlockCount() - expectedDataBlocks
+		t.Equal(fs.FreeBlockCount(), expectedFree)
+
+		// Periodically inject superblock bit-flip on a cloned device to verify CRC32C detection.
+		if consecutiveCleanCommits >= 2 && crcFallbackChecks < 20 {
+			let clone = CloneList(backing)
+			var cdev = match MemoryBlockDevice.New(clone.AsSlice(), FS_BLOCK_SIZE) {
+				.Ok(d) => d
+				.Err(e) => panic e.ToString()
+			}
+			let active = fs.ActiveSlot() as I64
+			match cdev.CorruptByte(active, 40, 0x80u8) {
+				.Ok(_) => {}
+				.Err(e) => panic e.ToString()
+			}
+			let fb = match FsBare.Mount(cdev) {
+				.Ok(f) => f
+				.Err(e) => panic ("fallback mount failed: " + e.ToString())
+			}
+			t.Assert(fb.Generation() < fs.Generation())
+			crcFallbackChecks += 1
+		} else if round % 50 == 25 && crcDoubleCorruptChecks < 10 {
+			let clone = CloneList(backing)
+			var cdev = match MemoryBlockDevice.New(clone.AsSlice(), FS_BLOCK_SIZE) {
+				.Ok(d) => d
+				.Err(e) => panic e.ToString()
+			}
+			match cdev.CorruptByte(0, 40, 0x80u8) {
+				.Ok(_) => {}
+				.Err(e) => panic e.ToString()
+			}
+			match cdev.CorruptByte(1, 40, 0x80u8) {
+				.Ok(_) => {}
+				.Err(e) => panic e.ToString()
+			}
+			match FsBare.Mount(cdev) {
+				.Ok(_) => panic "expected Corrupt when both superblock slots flipped"
+				.Err(e) => t.Equal(e.kind, FsErrorKind.Corrupt)
+			}
+			crcDoubleCorruptChecks += 1
+		}
+
+		round += 1
+	}
+
+	t.Assert(committedRounds > 100)
+	t.Assert(rolledBackRounds > 100)
+	t.Assert(crcFallbackChecks >= 10)
+	t.Assert(crcDoubleCorruptChecks >= 5)
+}
+
+@Test
+fun TestHostStorageKitAdapter(t: ^testing.Test) {
+	// 1. Bridge storage_kit.MemPageIo
+	let memIo = match storage_kit.MemPageIo.New(FS_BLOCK_SIZE) {
+		.Ok(m) => m
+		.Err(e) => panic e.ToString()
+	}
+	var dev = match PageIoBlockDevice[storage_kit.MemPageIo].New(memIo, 32) {
+		.Ok(d) => d
+		.Err(e) => panic e.ToString()
+	}
+	var mfs = match FsBare.Format(var dev) {
+		.Ok(f) => f
+		.Err(e) => panic e.ToString()
+	}
+	_ = match mfs.CreateFile(var dev, b"/note.txt") {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	let msg = b"bridged via storage-kit PageIo"
+	_ = match mfs.WriteFile(var dev, b"/note.txt", 0, msg) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	let mounted = match FsBare.Mount(dev) {
+		.Ok(f) => f
+		.Err(e) => panic e.ToString()
+	}
+	let out = MakeZeroList(msg.Len())
+	let rn = match mounted.ReadFile(dev, b"/note.txt", 0, out.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(rn, msg.Len())
+	t.Assert(SlicesEq(out.AsSlice(), msg))
+	match dev.Close() {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+
+	// 2. Bridge real host file via storage_kit.FilePageIo
+	let tmpDir = t.TempDir()
+	let imgPath = tmpDir + "/disk.img"
+	var fdev = match OpenHostFileBlockDevice(imgPath, 24) {
+		.Ok(d) => d
+		.Err(e) => panic e.ToString()
+	}
+	var ffs = match FsBare.Format(var fdev) {
+		.Ok(f) => f
+		.Err(e) => panic e.ToString()
+	}
+	_ = match ffs.CreateFile(var fdev, b"/boot.cfg") {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	_ = match ffs.WriteFile(var fdev, b"/boot.cfg", 0, b"root=/dev/vda") {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	match fdev.Close() {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+
+	// Reopen disk image from OS file and verify persistence!
+	let fdev2 = match OpenHostFileBlockDevice(imgPath, 24) {
+		.Ok(d) => d
+		.Err(e) => panic e.ToString()
+	}
+	defer {
+		_ = fdev2.Close()
+	}
+	let ffs2 = match FsBare.Mount(fdev2) {
+		.Ok(f) => f
+		.Err(e) => panic e.ToString()
+	}
+	let cfgBuf = MakeZeroList(13)
+	let cn = match ffs2.ReadFile(fdev2, b"/boot.cfg", 0, cfgBuf.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(cn, 13)
+	t.Assert(SlicesEq(cfgBuf.AsSlice(), b"root=/dev/vda"))
+}
