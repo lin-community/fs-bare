@@ -1,0 +1,89 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_FS)
+
+import std.testing
+import storage
+
+@Test
+fun TestHostStorageKitAdapter(t: ^testing.Test) {
+	// 1. Bridge storage.MemPageIo
+	let memIo = match storage.MemPageIo.New(FS_BLOCK_SIZE) {
+		.Ok(m) => m
+		.Err(e) => panic e.ToString()
+	}
+	var dev = match PageIoBlockDevice[storage.MemPageIo].New(memIo, 32) {
+		.Ok(d) => d
+		.Err(e) => panic e.ToString()
+	}
+	var mfs = match FsBare.Format(var dev) {
+		.Ok(f) => f
+		.Err(e) => panic e.ToString()
+	}
+	_ = match mfs.CreateFile(var dev, b"/note.txt") {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	let msg = b"bridged via storage PageIo"
+	_ = match mfs.WriteFile(var dev, b"/note.txt", 0, msg) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	let mounted = match FsBare.Mount(dev) {
+		.Ok(f) => f
+		.Err(e) => panic e.ToString()
+	}
+	let out = MakeZeroList(msg.Len())
+	let rn = match mounted.ReadFile(dev, b"/note.txt", 0, out.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(rn, msg.Len())
+	t.Assert(SlicesEq(out.AsSlice(), msg))
+	match dev.Close() {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+
+	// 2. Bridge real host file via storage.FilePageIo
+	let tmpDir = t.TempDir()
+	let imgPath = tmpDir + "/disk.img"
+	var fdev = match OpenHostFileBlockDevice(imgPath, 24) {
+		.Ok(d) => d
+		.Err(e) => panic e.ToString()
+	}
+	var ffs = match FsBare.Format(var fdev) {
+		.Ok(f) => f
+		.Err(e) => panic e.ToString()
+	}
+	_ = match ffs.CreateFile(var fdev, b"/boot.cfg") {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	_ = match ffs.WriteFile(var fdev, b"/boot.cfg", 0, b"root=/dev/vda") {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	match fdev.Close() {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+
+	// Reopen disk image from OS file and verify persistence!
+	let fdev2 = match OpenHostFileBlockDevice(imgPath, 24) {
+		.Ok(d) => d
+		.Err(e) => panic e.ToString()
+	}
+	defer {
+		_ = fdev2.Close()
+	}
+	let ffs2 = match FsBare.Mount(fdev2) {
+		.Ok(f) => f
+		.Err(e) => panic e.ToString()
+	}
+	let cfgBuf = MakeZeroList(13)
+	let cn = match ffs2.ReadFile(fdev2, b"/boot.cfg", 0, cfgBuf.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(cn, 13)
+	t.Assert(SlicesEq(cfgBuf.AsSlice(), b"root=/dev/vda"))
+}

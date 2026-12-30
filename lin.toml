@@ -1,6 +1,6 @@
 [package]
 name = "fs-bare"
-version = "0.1.0"
+version = "0.1.1"
 lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Zero-GC pure-Lin bare-metal COW block filesystem with dual-slot atomic superblocks, CRC32C integrity, bad-block skip list, and optional storage PageIo adapter."

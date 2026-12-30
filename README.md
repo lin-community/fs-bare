@@ -8,7 +8,7 @@ Zero-GC, 100% safe pure-Lin bare-metal Copy-on-Write (COW) block filesystem desi
 
 - **Core (`@file:NoGC`, `--bare` clean, zero external dependencies)**:
   - `src/device.lin`: Zero-dependency `BlockDevice` DIP trait (`BlockSize`, `BlockCount`, `ReadBlock`, `WriteBlock`, `Sync`) plus deterministic fault-injecting `MemoryBlockDevice` (`FailAfterNWrites`, `FailAfterNWritesTorn`, `FailNextSync`, `CorruptByte`).
-  - `src/crc32c.lin`: 100% safe Slicing-by-4 Castagnoli CRC32C (RFC 3720 / iSCSI) using a 4 KiB `.rodata` table with zero heap allocations.
+  - `src/crc32c.lin`: 100% safe Slicing-by-8 Castagnoli CRC32C (RFC 3720 / iSCSI) using 8 fixed `Array[U32, 256]` `.rodata` tables (8 KiB) with zero heap allocations.
   - `src/core.lin`: Superblock, allocation bitmap + bad-block skip list, sharded inode table (per-block CRC32C), and directory table codecs.
   - `src/fs.lin`: Power-loss atomic dual-slot COW filesystem (`FsBare`).
 - **Hosted Adapter (`@file:When(BuildTarget.HAS_FS)`)**:
@@ -26,7 +26,7 @@ Zero-GC, 100% safe pure-Lin bare-metal Copy-on-Write (COW) block filesystem desi
 
 ```toml
 [dependencies]
-fs_bare = { pkg = "lin-community/fs-bare", version = ">=0.1.0" }
+fs_bare = { pkg = "lin-community/fs-bare", version = ">=0.1.1" }
 ```
 
 ```lin
@@ -47,12 +47,12 @@ fun BareSmoke(backing: Slice[U8]) -> I64 ! fs_bare.FsError {
 
 ## Benchmarks
 
-Measured with `lin bench --samples 3 .` on `aarch64-macos` (`lin 0.22.0-dev`):
+Measured with `lin bench --opt speed --samples 5 --time 200ms .` on `aarch64-macos` (`Lin 0.22.0-rc.1`):
 
-| Benchmark | Median | Mean | Throughput | B/op | allocs/op |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| `BenchFsBareCrc32cBlock` | `13.1 us` | `13.3 us` | `298.4 MB/s` | `0 B` | `0` |
-| `BenchFsBareWriteRead4K` | `148.2 us` | `152.2 us` | `52.7 MB/s` | `0 B` | `0` |
+| Benchmark | `0.1.0` Baseline | `0.1.1` Optimized | Speedup | Throughput | B/op | allocs/op |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `BenchFsBareCrc32cBlock` | `9.2 us` (`423.7 MB/s`) | **`6.7 us`** | **1.37×** | **`585.9 MB/s`** | `0 B` | `0` |
+| `BenchFsBareWriteRead4K` | `86.0 us` (`90.8 MB/s`) | **`56.1 us`** | **1.53×** | **`139.2 MB/s`** | `0 B` | `0` |
 
 ## Cross-Target Verification
 

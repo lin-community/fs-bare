@@ -146,7 +146,7 @@ pub fun EncodeSuperblock(sb: Superblock, dst: Slice[U8]) -> Unit ! FsError {
 	if dst.Len() != FS_BLOCK_SIZE {
 		return .Err(NewFsError(.InvalidInput, "fs-bare: superblock buffer must be 4096 bytes"))
 	}
-	ZeroSlice(dst)
+	ZeroSlice(dst[92..BLOCK_CRC_OFFSET])
 	PutU64Le(dst, 0, sb.magic)
 	PutU32Le(dst, 8, sb.version)
 	PutU32Le(dst, 12, sb.blockSize)
@@ -361,12 +361,12 @@ def BitmapState {
 	}
 }
 
-/// Encodes `bm` into a 4 KiB metadata block and returns the full-block CRC32C.
-pub fun EncodeBitmapBlock(bm: BitmapState, generation: U64, dst: Slice[U8]) -> U32 ! FsError {
+/// Internal by-reference bitmap block encoder avoiding 4 KiB `BitmapState` value copies.
+fun EncodeBitmapBlockRef(var bm: BitmapState, generation: U64, dst: Slice[U8]) -> U32 ! FsError {
 	if dst.Len() != FS_BLOCK_SIZE {
 		return .Err(NewFsError(.InvalidInput, "fs-bare: bitmap buffer must be 4096 bytes"))
 	}
-	ZeroSlice(dst)
+	ZeroSlice(dst[0..288])
 	PutU32Le(dst, 0, MAGIC_BITMAP)
 	PutU32Le(dst, 4, FS_VERSION)
 	PutU64Le(dst, 8, generation)
@@ -377,14 +377,16 @@ pub fun EncodeBitmapBlock(bm: BitmapState, generation: U64, dst: Slice[U8]) -> U
 		PutU32Le(dst, 32 + i * 4, bm.badBlocks[i])
 		i += 1
 	}
-	var b: I64 = 0
-	for b < BITMAP_BYTES {
-		dst[288 + b] = bm.bits[b]
-		b += 1
-	}
+	try CopyBytes(dst, 288, bm.bits.AsSlice(), 0, BITMAP_BYTES)
 	let innerCrc = Crc32c(dst[0..BLOCK_CRC_OFFSET])
 	PutU32Le(dst, BLOCK_CRC_OFFSET, innerCrc)
-	.Ok(Crc32c(dst))
+	.Ok(Crc32cUpdate(innerCrc, dst[BLOCK_CRC_OFFSET..FS_BLOCK_SIZE]))
+}
+
+/// Encodes `bm` into a 4 KiB metadata block and returns the full-block CRC32C.
+pub fun EncodeBitmapBlock(bm: BitmapState, generation: U64, dst: Slice[U8]) -> U32 ! FsError {
+	var copy = bm
+	EncodeBitmapBlockRef(var copy, generation, dst)
 }
 
 /// Decodes and validates a 4 KiB bitmap + bad-block metadata block against `expectedCrc`.
@@ -392,10 +394,11 @@ pub fun DecodeBitmapBlock(buf: Slice[U8], expectedCrc: U32, expectedTotal: I64) 
 	if buf.Len() != FS_BLOCK_SIZE {
 		return .Err(NewFsError(.InvalidInput, "fs-bare: bitmap buffer must be 4096 bytes"))
 	}
-	if Crc32c(buf) != expectedCrc {
+	let innerCrc = Crc32c(buf[0..BLOCK_CRC_OFFSET])
+	if Crc32cUpdate(innerCrc, buf[BLOCK_CRC_OFFSET..FS_BLOCK_SIZE]) != expectedCrc {
 		return .Err(NewFsError(.Corrupt, "fs-bare: bitmap block CRC32C mismatch"))
 	}
-	if GetU32Le(buf, BLOCK_CRC_OFFSET) != Crc32c(buf[0..BLOCK_CRC_OFFSET]) {
+	if GetU32Le(buf, BLOCK_CRC_OFFSET) != innerCrc {
 		return .Err(NewFsError(.Corrupt, "fs-bare: bitmap internal CRC32C mismatch"))
 	}
 	if GetU32Le(buf, 0) != MAGIC_BITMAP || GetU32Le(buf, 4) != FS_VERSION {
@@ -474,6 +477,10 @@ pub fun EncodeInodeBlock(inodes: Slice[Inode], shard: I64, generation: U64, dst:
 	var slot: I64 = 0
 	for slot < INODES_PER_BLOCK {
 		let ino = inodes[shard * INODES_PER_BLOCK + slot]
+		if ino.kind == .Free && ino.id == 0u32 {
+			slot += 1
+			continue
+		}
 		let base = 32 + slot * 128
 		PutU32Le(dst, base, ino.id)
 		dst[base + 4] = ino.kind.ToU8()
@@ -492,7 +499,7 @@ pub fun EncodeInodeBlock(inodes: Slice[Inode], shard: I64, generation: U64, dst:
 	}
 	let innerCrc = Crc32c(dst[0..BLOCK_CRC_OFFSET])
 	PutU32Le(dst, BLOCK_CRC_OFFSET, innerCrc)
-	.Ok(Crc32c(dst))
+	.Ok(Crc32cUpdate(innerCrc, dst[BLOCK_CRC_OFFSET..FS_BLOCK_SIZE]))
 }
 
 /// Decodes and validates one 4 KiB inode table shard into `dstInodes[shard*31 .. (shard+1)*31]`.
@@ -506,10 +513,11 @@ pub fun DecodeInodeBlock(
 	if buf.Len() != FS_BLOCK_SIZE || (shard != 0 && shard != 1) {
 		return .Err(NewFsError(.InvalidInput, "fs-bare: invalid inode decode arguments"))
 	}
-	if Crc32c(buf) != expectedCrc {
+	let innerCrc = Crc32c(buf[0..BLOCK_CRC_OFFSET])
+	if Crc32cUpdate(innerCrc, buf[BLOCK_CRC_OFFSET..FS_BLOCK_SIZE]) != expectedCrc {
 		return .Err(NewFsError(.Corrupt, "fs-bare: inode block CRC32C mismatch"))
 	}
-	if GetU32Le(buf, BLOCK_CRC_OFFSET) != Crc32c(buf[0..BLOCK_CRC_OFFSET]) {
+	if GetU32Le(buf, BLOCK_CRC_OFFSET) != innerCrc {
 		return .Err(NewFsError(.Corrupt, "fs-bare: inode block internal CRC32C mismatch"))
 	}
 	if GetU32Le(buf, 0) != MAGIC_INODE || GetU32Le(buf, 4) as I64 != shard {
@@ -601,6 +609,10 @@ pub fun EncodeDirBlock(dirs: Slice[DirEntry], generation: U64, dst: Slice[U8]) -
 	var slot: I64 = 0
 	for slot < MAX_DIR_ENTRIES {
 		let ent = dirs[slot]
+		if ent.childInode == 0u32 && ent.parentInode == 0u32 && ent.kind == .Free && ent.nameLen == 0u8 {
+			slot += 1
+			continue
+		}
 		if ent.childInode != 0u32 {
 			liveCount += 1u32
 		}
@@ -619,7 +631,7 @@ pub fun EncodeDirBlock(dirs: Slice[DirEntry], generation: U64, dst: Slice[U8]) -
 	PutU32Le(dst, 16, liveCount)
 	let innerCrc = Crc32c(dst[0..BLOCK_CRC_OFFSET])
 	PutU32Le(dst, BLOCK_CRC_OFFSET, innerCrc)
-	.Ok(Crc32c(dst))
+	.Ok(Crc32cUpdate(innerCrc, dst[BLOCK_CRC_OFFSET..FS_BLOCK_SIZE]))
 }
 
 /// Decodes and validates a 4 KiB directory table block into `dstDirs`.
@@ -627,10 +639,11 @@ pub fun DecodeDirBlock(buf: Slice[U8], expectedCrc: U32, dstDirs: Slice[DirEntry
 	if buf.Len() != FS_BLOCK_SIZE || dstDirs.Len() < MAX_DIR_ENTRIES {
 		return .Err(NewFsError(.InvalidInput, "fs-bare: invalid directory decode arguments"))
 	}
-	if Crc32c(buf) != expectedCrc {
+	let innerCrc = Crc32c(buf[0..BLOCK_CRC_OFFSET])
+	if Crc32cUpdate(innerCrc, buf[BLOCK_CRC_OFFSET..FS_BLOCK_SIZE]) != expectedCrc {
 		return .Err(NewFsError(.Corrupt, "fs-bare: directory block CRC32C mismatch"))
 	}
-	if GetU32Le(buf, BLOCK_CRC_OFFSET) != Crc32c(buf[0..BLOCK_CRC_OFFSET]) {
+	if GetU32Le(buf, BLOCK_CRC_OFFSET) != innerCrc {
 		return .Err(NewFsError(.Corrupt, "fs-bare: directory internal CRC32C mismatch"))
 	}
 	if GetU32Le(buf, 0) != MAGIC_DIR || GetU32Le(buf, 4) != FS_VERSION {

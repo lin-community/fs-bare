@@ -8,7 +8,7 @@
 
 - **核心层（`@file:NoGC`，通过 `--bare` 编译，零外部依赖）**：
   - `src/device.lin`：零依赖 `BlockDevice` DIP 契约（`BlockSize`、`BlockCount`、`ReadBlock`、`WriteBlock`、`Sync`），内置确定性掉电/损坏故障注入设备 `MemoryBlockDevice`（支持 `FailAfterNWrites`、`FailAfterNWritesTorn`、`FailNextSync`、`CorruptByte`）。
-  - `src/crc32c.lin`：100% 安全、零分配的 Slicing-by-4 Castagnoli CRC32C（RFC 3720 / iSCSI，4 KiB `.rodata` 查表）。
+  - `src/crc32c.lin`：100% 安全、零分配的 Slicing-by-8 Castagnoli CRC32C（RFC 3720 / iSCSI，8×`Array[U32, 256]` 共 8 KiB `.rodata` 查表）。
   - `src/core.lin`：超级块、分配位图与坏块跳过表、分片 Inode 表（含逐块 CRC32C）及目录项表编解码。
   - `src/fs.lin`：掉电原子双槽位 COW 文件系统核心（`FsBare`）。
 - **宿主适配层（`@file:When(BuildTarget.HAS_FS)`）**：
@@ -26,7 +26,7 @@
 
 ```toml
 [dependencies]
-fs_bare = { pkg = "lin-community/fs-bare", version = ">=0.1.0" }
+fs_bare = { pkg = "lin-community/fs-bare", version = ">=0.1.1" }
 ```
 
 ```lin
@@ -47,12 +47,12 @@ fun BareSmoke(backing: Slice[U8]) -> I64 ! fs_bare.FsError {
 
 ## 基准测试
 
-在 `aarch64-macos`（`lin 0.22.0-dev`）下运行 `lin bench --samples 3 .` 实测结果：
+在 `aarch64-macos`（`Lin 0.22.0-rc.1`）下运行 `lin bench --opt speed --samples 5 --time 200ms .` 实测结果：
 
-| Benchmark | 中位数 | 均值 | 吞吐量 | B/op | allocs/op |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| `BenchFsBareCrc32cBlock` | `13.1 us` | `13.3 us` | `298.4 MB/s` | `0 B` | `0` |
-| `BenchFsBareWriteRead4K` | `148.2 us` | `152.2 us` | `52.7 MB/s` | `0 B` | `0` |
+| Benchmark | `0.1.0` 基线 | `0.1.1` 优化后 | 加速比 | 吞吐量 | B/op | allocs/op |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `BenchFsBareCrc32cBlock` | `9.2 us` (`423.7 MB/s`) | **`6.7 us`** | **1.37×** | **`585.9 MB/s`** | `0 B` | `0` |
+| `BenchFsBareWriteRead4K` | `86.0 us` (`90.8 MB/s`) | **`56.1 us`** | **1.53×** | **`139.2 MB/s`** | `0 B` | `0` |
 
 ## 跨目标验证
 

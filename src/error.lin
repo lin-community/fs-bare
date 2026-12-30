@@ -1,6 +1,8 @@
 //! Structured error types and overflow-safe little-endian wire helpers for `fs-bare`.
 @file:NoGC
 
+import core.simd
+
 /// Categorized error kinds for bare-metal block filesystem operations.
 pub enum FsErrorKind {
 	InvalidInput
@@ -177,6 +179,25 @@ pub fun PutU64Le(dst: Slice[U8], off: I64, v: U64) {
 pub fun ZeroSlice(dst: Slice[U8]) {
 	let n = dst.Len()
 	var i: I64 = 0
+	for n - i >= 16 {
+		dst[i + 15] = 0u8
+		dst[i] = 0u8
+		dst[i + 1] = 0u8
+		dst[i + 2] = 0u8
+		dst[i + 3] = 0u8
+		dst[i + 4] = 0u8
+		dst[i + 5] = 0u8
+		dst[i + 6] = 0u8
+		dst[i + 7] = 0u8
+		dst[i + 8] = 0u8
+		dst[i + 9] = 0u8
+		dst[i + 10] = 0u8
+		dst[i + 11] = 0u8
+		dst[i + 12] = 0u8
+		dst[i + 13] = 0u8
+		dst[i + 14] = 0u8
+		i += 16
+	}
 	for i < n {
 		dst[i] = 0u8
 		i += 1
@@ -192,6 +213,27 @@ pub fun CopyBytes(dst: Slice[U8], dstOff: I64, src: Slice[U8], srcOff: I64, n: I
 		return .Err(NewFsError(.OutOfRange, "fs-bare: byte copy out of bounds"))
 	}
 	var i: I64 = 0
+	for n - i >= 16 {
+		let v = simd.U8x16.LoadSlice(src, srcOff + i)
+		let d = dstOff + i
+		dst[d + 15] = v.lanes[15]
+		dst[d] = v.lanes[0]
+		dst[d + 1] = v.lanes[1]
+		dst[d + 2] = v.lanes[2]
+		dst[d + 3] = v.lanes[3]
+		dst[d + 4] = v.lanes[4]
+		dst[d + 5] = v.lanes[5]
+		dst[d + 6] = v.lanes[6]
+		dst[d + 7] = v.lanes[7]
+		dst[d + 8] = v.lanes[8]
+		dst[d + 9] = v.lanes[9]
+		dst[d + 10] = v.lanes[10]
+		dst[d + 11] = v.lanes[11]
+		dst[d + 12] = v.lanes[12]
+		dst[d + 13] = v.lanes[13]
+		dst[d + 14] = v.lanes[14]
+		i += 16
+	}
 	for i < n {
 		dst[dstOff + i] = src[srcOff + i]
 		i += 1

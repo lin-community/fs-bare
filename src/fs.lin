@@ -528,7 +528,7 @@ def FsBare {
 			fi += 1
 		}
 
-		let newBmCrc = try EncodeBitmapBlock(nextBitmap, newGen, scratch.AsSlice())
+		let newBmCrc = try EncodeBitmapBlockRef(var nextBitmap, newGen, scratch.AsSlice())
 		try dev.WriteBlock(newBmBlk, scratch.AsSlice())
 
 		// Barrier #1: every new data & metadata block is durable before superblock toggle.
@@ -735,7 +735,6 @@ def FsBare {
 
 		var pendingFree: Array[U32, 16] = Array.Zero()
 		var pendingFreeCount: I64 = 0
-		var blockBuf: Array[U8, 4096] = Array.Zero()
 		var cursor = self.allocCursor
 
 		let firstTouch = offset / FS_BLOCK_SIZE
@@ -746,7 +745,7 @@ def FsBare {
 			let isGapNew = bi >= oldBlockCount && bi < firstTouch
 			let isTouched = bi >= firstTouch && bi <= lastTouch
 			if isGapNew {
-				ZeroSlice(blockBuf.AsSlice())
+				var blockBuf: Array[U8, 4096] = Array.Zero()
 				let freshBlk = try nextBm.AllocBlock(cursor)
 				cursor = freshBlk + 1
 				try dev.WriteBlock(freshBlk, blockBuf.AsSlice())
@@ -760,26 +759,36 @@ def FsBare {
 				let copyLen = ovEnd - ovStart
 				let fullOverwrite = copyLen == FS_BLOCK_SIZE
 
-				if bi < oldBlockCount {
-					if !fullOverwrite {
+				if fullOverwrite {
+					if bi < oldBlockCount {
+						pendingFree[pendingFreeCount] = curIno.blocks[bi]
+						pendingFreeCount += 1
+					}
+					let srcStart = ovStart - offset
+					let blockSlice = data[srcStart..srcStart + FS_BLOCK_SIZE]
+					let freshBlk = try nextBm.AllocBlock(cursor)
+					cursor = freshBlk + 1
+					try dev.WriteBlock(freshBlk, blockSlice)
+					nextIno.blocks[bi] = freshBlk as U32
+					nextIno.blockCrcs[bi] = Crc32c(blockSlice)
+				} else {
+					var blockBuf: Array[U8, 4096] = Array.Zero()
+					if bi < oldBlockCount {
 						let oldBlk = curIno.blocks[bi] as I64
 						try dev.ReadBlock(oldBlk, blockBuf.AsSlice())
 						if Crc32c(blockBuf.AsSlice()) != curIno.blockCrcs[bi] {
 							return .Err(NewFsError(.Corrupt, "fs-bare: existing file data block failed CRC32C"))
 						}
+						pendingFree[pendingFreeCount] = curIno.blocks[bi]
+						pendingFreeCount += 1
 					}
-					pendingFree[pendingFreeCount] = curIno.blocks[bi]
-					pendingFreeCount += 1
-				} else if !fullOverwrite {
-					ZeroSlice(blockBuf.AsSlice())
+					try CopyBytes(blockBuf.AsSlice(), ovStart - blkStart, data, ovStart - offset, copyLen)
+					let freshBlk = try nextBm.AllocBlock(cursor)
+					cursor = freshBlk + 1
+					try dev.WriteBlock(freshBlk, blockBuf.AsSlice())
+					nextIno.blocks[bi] = freshBlk as U32
+					nextIno.blockCrcs[bi] = Crc32c(blockBuf.AsSlice())
 				}
-
-				try CopyBytes(blockBuf.AsSlice(), ovStart - blkStart, data, ovStart - offset, copyLen)
-				let freshBlk = try nextBm.AllocBlock(cursor)
-				cursor = freshBlk + 1
-				try dev.WriteBlock(freshBlk, blockBuf.AsSlice())
-				nextIno.blocks[bi] = freshBlk as U32
-				nextIno.blockCrcs[bi] = Crc32c(blockBuf.AsSlice())
 			}
 			bi += 1
 		}
@@ -829,7 +838,6 @@ def FsBare {
 		let avail = fileSize - offset
 		let toRead = if dst.Len() < avail { dst.Len() } else { avail }
 
-		var blockBuf: Array[U8, 4096] = Array.Zero()
 		var done: I64 = 0
 		for done < toRead {
 			let curPos = offset + done
@@ -838,15 +846,25 @@ def FsBare {
 				return .Err(NewFsError(.Corrupt, "fs-bare: inode size exceeds allocated blockCount"))
 			}
 			let blkId = ino.blocks[bi] as I64
-			try dev.ReadBlock(blkId, blockBuf.AsSlice())
-			if Crc32c(blockBuf.AsSlice()) != ino.blockCrcs[bi] {
-				return .Err(NewFsError(.Corrupt, "fs-bare: file data block CRC32C mismatch"))
-			}
 			let inBlkOff = curPos % FS_BLOCK_SIZE
 			let blkRem = FS_BLOCK_SIZE - inBlkOff
 			let rem = toRead - done
 			let chunk = if rem < blkRem { rem } else { blkRem }
-			try CopyBytes(dst, done, blockBuf.AsSlice(), inBlkOff, chunk)
+			if inBlkOff == 0 && chunk == FS_BLOCK_SIZE {
+				let target = dst[done..done + FS_BLOCK_SIZE]
+				try dev.ReadBlock(blkId, target)
+				if Crc32c(target) != ino.blockCrcs[bi] {
+					ZeroSlice(target)
+					return .Err(NewFsError(.Corrupt, "fs-bare: file data block CRC32C mismatch"))
+				}
+			} else {
+				var blockBuf: Array[U8, 4096] = Array.Zero()
+				try dev.ReadBlock(blkId, blockBuf.AsSlice())
+				if Crc32c(blockBuf.AsSlice()) != ino.blockCrcs[bi] {
+					return .Err(NewFsError(.Corrupt, "fs-bare: file data block CRC32C mismatch"))
+				}
+				try CopyBytes(dst, done, blockBuf.AsSlice(), inBlkOff, chunk)
+			}
 			done += chunk
 		}
 		.Ok(done)
