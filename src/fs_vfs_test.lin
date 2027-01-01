@@ -1,0 +1,473 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun MustDev(backing: Slice[U8]) -> MemoryBlockDevice {
+	match MemoryBlockDevice.New(backing, FS_BLOCK_SIZE) {
+		.Ok(d) => d
+		.Err(e) => panic e.ToString()
+	}
+}
+
+fun MustFormat(var dev: MemoryBlockDevice) -> FsBare {
+	match FsBare.Format(var dev) {
+		.Ok(f) => f
+		.Err(e) => panic e.ToString()
+	}
+}
+
+fun MustMount(dev: MemoryBlockDevice) -> FsBare {
+	match FsBare.Mount(dev) {
+		.Ok(f) => f
+		.Err(e) => panic e.ToString()
+	}
+}
+
+fun MakeRepeatedBytes(n: I64, ch: U8) -> List[U8] {
+	let out = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push(ch)
+		i += 1
+	}
+	out
+}
+
+@Test
+fun TestPathValidationAndNormalization(t: ^testing.Test) {
+	// Single-component boundary checks: 52 bytes allowed, 53 bytes -> NameTooLong.
+	let ok52 = MakeRepeatedBytes(MAX_NAME_LEN, b'a')
+	match ValidatePathComponent(ok52.AsSlice()) {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+	let bad53 = MakeRepeatedBytes(MAX_NAME_LEN + 1, b'a')
+	match ValidatePathComponent(bad53.AsSlice()) {
+		.Ok(_) => panic "expected NameTooLong"
+		.Err(e) => t.Equal(e.kind, FsErrorKind.NameTooLong)
+	}
+	match ValidatePathComponent(b".") {
+		.Ok(_) => panic "expected InvalidInput"
+		.Err(e) => t.Equal(e.kind, FsErrorKind.InvalidInput)
+	}
+	match ValidatePathComponent(b"..") {
+		.Ok(_) => panic "expected InvalidInput"
+		.Err(e) => t.Equal(e.kind, FsErrorKind.InvalidInput)
+	}
+	let nulComp: List[U8] = [b'a', 0u8, b'b']
+	match ValidatePathComponent(nulComp.AsSlice()) {
+		.Ok(_) => panic "expected InvalidInput"
+		.Err(e) => t.Equal(e.kind, FsErrorKind.InvalidInput)
+	}
+
+	// Normalization collapses slashes, strips trailing slashes, preserves root.
+	let normBuf: Array[U8, 64] = Array.Zero()
+	let r0 = match NormalizePath(b"///", normBuf.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(r0, 1)
+	t.Assert(SlicesEq(normBuf.AsSlice()[0..r0], b"/"))
+
+	let r1 = match NormalizePath(b"//etc///init.d//net/", normBuf.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(r1, 15)
+	t.Assert(SlicesEq(normBuf.AsSlice()[0..r1], b"/etc/init.d/net"))
+	t.Equal(
+		match PathDepth(b"//etc///init.d//net/") {
+			.Ok(d) => d
+			.Err(e) => panic e.ToString()
+		},
+		3,
+	)
+	t.Equal(
+		match PathDepth(b"///") {
+			.Ok(d) => d
+			.Err(e) => panic e.ToString()
+		},
+		0,
+	)
+
+	// Short destination buffer returns OutOfRange.
+	let tinyBuf: Array[U8, 4] = Array.Zero()
+	match NormalizePath(b"/etc/cfg", tinyBuf.AsSlice()) {
+		.Ok(_) => panic "expected OutOfRange"
+		.Err(e) => t.Equal(e.kind, FsErrorKind.OutOfRange)
+	}
+
+	// Long component under missing parent fails immediately with NameTooLong.
+	let longPath = List[U8].WithCapacity(64)
+	longPath.AppendSlice(b"/missing/")
+	longPath.AppendSlice(bad53.AsSlice())
+	match ValidatePath(longPath.AsSlice()) {
+		.Ok(_) => panic "expected NameTooLong"
+		.Err(e) => t.Equal(e.kind, FsErrorKind.NameTooLong)
+	}
+
+	let backing = MakeZeroList(32 * FS_BLOCK_SIZE)
+	var dev = MustDev(backing.AsSlice())
+	var fs = MustFormat(var dev)
+	match fs.Stat(longPath.AsSlice()) {
+		.Ok(_) => panic "expected NameTooLong"
+		.Err(e) => t.Equal(e.kind, FsErrorKind.NameTooLong)
+	}
+	match fs.MkdirAll(var dev, longPath.AsSlice()) {
+		.Ok(_) => panic "expected NameTooLong"
+		.Err(e) => t.Equal(e.kind, FsErrorKind.NameTooLong)
+	}
+
+	// Overlong raw path (> MAX_PATH_LEN) rejected with InvalidInput.
+	let hugePath = List[U8].WithCapacity(MAX_PATH_LEN + 2)
+	hugePath.Push(b'/')
+	var i: I64 = 0
+	for i <= MAX_PATH_LEN {
+		hugePath.Push(b'x')
+		i += 1
+	}
+	match ValidatePath(hugePath.AsSlice()) {
+		.Ok(_) => panic "expected InvalidInput"
+		.Err(e) => t.Equal(e.kind, FsErrorKind.InvalidInput)
+	}
+}
+
+@Test
+fun TestMultiLevelResolutionAndMkdirAll(t: ^testing.Test) {
+	let backing = MakeZeroList(48 * FS_BLOCK_SIZE)
+	var dev = MustDev(backing.AsSlice())
+	var fs = MustFormat(var dev)
+	t.Equal(fs.TotalBlockCount(), 48)
+
+	// Atomic deep MkdirAll increments generation by exactly 1.
+	let gen0 = fs.Generation()
+	let leafId = match fs.MkdirAll(var dev, b"/sys/dev/blk/nvme0/part1") {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(fs.Generation(), gen0 + 1u64)
+
+	// Idempotent MkdirAll does not commit a new generation.
+	let sameId = match fs.MkdirAll(var dev, b"//sys/dev///blk/nvme0/part1/") {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(sameId, leafId)
+	t.Equal(fs.Generation(), gen0 + 1u64)
+	t.Equal(
+		match fs.MkdirAll(var dev, b"///") {
+			.Ok(id) => id
+			.Err(e) => panic e.ToString()
+		},
+		ROOT_INODE_ID,
+	)
+
+	// Predicates & multi-level resolution helpers.
+	t.Assert(fs.Exists(b"/sys/dev/blk/nvme0/part1"))
+	t.Assert(fs.IsDir(b"/sys/dev/blk/nvme0/part1"))
+	t.Assert(!fs.IsFile(b"/sys/dev/blk/nvme0/part1"))
+	t.Assert(!fs.Exists(b"/sys/dev/blk/missing"))
+
+	let fileId = match fs.CreateFile(var dev, b"/sys/dev/blk/nvme0/part1/label") {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	t.Assert(fs.IsFile(b"/sys/dev/blk/nvme0/part1/label"))
+	t.Equal(
+		match fs.ResolveInodeId(b"/sys/dev/blk/nvme0/part1/label") {
+			.Ok(id) => id
+			.Err(e) => panic e.ToString()
+		},
+		fileId,
+	)
+
+	let st = match fs.StatByInode(fileId) {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(st.kind, InodeKind.File)
+	t.Equal(st.parentId, leafId)
+
+	let rp = match fs.ResolveParentInfo(b"/sys/dev/blk/nvme0/part1/label") {
+		.Ok(p) => p
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(rp.parentInode, leafId)
+	t.Equal(rp.nameLen, 5)
+
+	// MkdirAll beneath a regular file fails with NotDir.
+	match fs.MkdirAll(var dev, b"/sys/dev/blk/nvme0/part1/label/sub") {
+		.Ok(_) => panic "expected NotDir"
+		.Err(e) => t.Equal(e.kind, FsErrorKind.NotDir)
+	}
+
+	// Remount confirms full nested tree durability.
+	let fs2 = MustMount(dev)
+	t.Assert(fs2.IsFile(b"/sys/dev/blk/nvme0/part1/label"))
+	t.Equal(
+		match fs2.ResolveInodeId(b"/sys/dev/blk/nvme0/part1") {
+			.Ok(id) => id
+			.Err(e) => panic e.ToString()
+		},
+		leafId,
+	)
+}
+
+@Test
+fun TestReadDirProbeAndPackedContract(t: ^testing.Test) {
+	let backing = MakeZeroList(48 * FS_BLOCK_SIZE)
+	var dev = MustDev(backing.AsSlice())
+	var fs = MustFormat(var dev)
+
+	_ = match fs.Mkdir(var dev, b"/d") {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+
+	// Empty directory probe & packed contract.
+	t.Equal(
+		match fs.ReadDirCount(b"/d") {
+			.Ok(c) => c
+			.Err(e) => panic e.ToString()
+		},
+		0,
+	)
+	let emptyProbe = match fs.ProbeDir(b"/d") {
+		.Ok(p) => p
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(emptyProbe.entryCount, 0)
+	t.Equal(emptyProbe.totalNameBytes, 0)
+	t.Equal(emptyProbe.packedBytes, 0)
+	let emptySlice: Array[U8, 0] = Array.Zero()
+	t.Equal(
+		match fs.ReadDirPacked(b"/d", b'\n', emptySlice.AsSlice()) {
+			.Ok(n) => n
+			.Err(e) => panic e.ToString()
+		},
+		0,
+	)
+
+	// Populate 4 entries: alpha(5), beta.txt(8), sub(3), z(1) => raw=17, packed=21.
+	_ = match fs.CreateFile(var dev, b"/d/alpha") {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	_ = match fs.CreateFile(var dev, b"/d/beta.txt") {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	_ = match fs.Mkdir(var dev, b"/d/sub") {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	_ = match fs.CreateFile(var dev, b"/d/z") {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+
+	t.Equal(
+		match fs.ReadDirCount(b"/d") {
+			.Ok(c) => c
+			.Err(e) => panic e.ToString()
+		},
+		4,
+	)
+	let probe = match fs.ProbeDir(b"/d") {
+		.Ok(p) => p
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(probe.entryCount, 4)
+	t.Equal(probe.totalNameBytes, 17)
+	t.Equal(probe.packedBytes, 21)
+
+	// Two-phase lin_pal_fs_readdir contract: probe (dst len 0) -> short -> exact fill.
+	let need = match fs.ReadDirPacked(b"/d", b'\n', emptySlice.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(need, 21)
+
+	let shortBuf = MakeZeroList(20)
+	match fs.ReadDirPacked(b"/d", b'\n', shortBuf.AsSlice()) {
+		.Ok(_) => panic "expected OutOfRange"
+		.Err(e) => t.Equal(e.kind, FsErrorKind.OutOfRange)
+	}
+
+	let exactBuf = MakeZeroList(need)
+	let filled = match fs.ReadDirPacked(b"/d", b'\n', exactBuf.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(filled, 21)
+	t.Assert(SlicesEq(exactBuf.AsSlice(), b"alpha\nbeta.txt\nsub\nz\n"))
+
+	// NUL-delimited variant.
+	let nulBuf = MakeZeroList(need)
+	let nulFilled = match fs.ReadDirPacked(b"/d", 0u8, nulBuf.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(nulFilled, 21)
+	t.Equal(nulBuf[5], 0u8)
+	t.Equal(nulBuf[20], 0u8)
+
+	// Paginated ListDirAt recovers all 4 entries using a 2-slot buffer.
+	let page: Array[DirEntryInfo, 2] = Array.Zero()
+	let c0 = match fs.ListDirAt(b"/d", 0, page.AsSlice()) {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(c0, 2)
+	t.Assert(page[0].NameEquals(b"alpha"))
+	t.Assert(page[1].NameEquals(b"beta.txt"))
+	let c1 = match fs.ListDirAt(b"/d", 2, page.AsSlice()) {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(c1, 2)
+	t.Assert(page[0].NameEquals(b"sub"))
+	t.Assert(page[1].NameEquals(b"z"))
+	t.Equal(
+		match fs.ListDirAt(b"/d", 4, page.AsSlice()) {
+			.Ok(c) => c
+			.Err(e) => panic e.ToString()
+		},
+		0,
+	)
+
+	// ReadDir helpers reject files with NotDir.
+	match fs.ProbeDir(b"/d/alpha") {
+		.Ok(_) => panic "expected NotDir"
+		.Err(e) => t.Equal(e.kind, FsErrorKind.NotDir)
+	}
+	match fs.ReadDirPacked(b"/d/alpha", b'\n', emptySlice.AsSlice()) {
+		.Ok(_) => panic "expected NotDir"
+		.Err(e) => t.Equal(e.kind, FsErrorKind.NotDir)
+	}
+}
+
+@Test
+fun TestRenameSemanticsAndSyncDurability(t: ^testing.Test) {
+	let backing = MakeZeroList(64 * FS_BLOCK_SIZE)
+	var dev = MustDev(backing.AsSlice())
+	var fs = MustFormat(var dev)
+
+	_ = match fs.MkdirAll(var dev, b"/a/sub") {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	_ = match fs.Mkdir(var dev, b"/b") {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	let srcId = match fs.CreateFile(var dev, b"/a/src.bin") {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	let srcData = MakePattern(5000, 0x10203040u64)
+	_ = match fs.WriteFile(var dev, b"/a/src.bin", 0, srcData.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+
+	// Self-rename is a no-op.
+	let genBefore = fs.Generation()
+	match fs.Rename(var dev, b"/a/src.bin", b"//a//src.bin") {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(fs.Generation(), genBefore)
+
+	// Cross-directory overwrite frees victim's data blocks atomically.
+	_ = match fs.CreateFile(var dev, b"/b/victim.bin") {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	let victimData = MakePattern(8192, 0xDEADBEEFu64)
+	_ = match fs.WriteFile(var dev, b"/b/victim.bin", 0, victimData.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	let freeBeforeOverwrite = fs.FreeBlockCount()
+	match fs.Rename(var dev, b"/a/src.bin", b"/b/victim.bin") {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(fs.FreeBlockCount(), freeBeforeOverwrite + 2)
+	t.Assert(!fs.Exists(b"/a/src.bin"))
+	t.Equal(
+		match fs.ResolveInodeId(b"/b/victim.bin") {
+			.Ok(id) => id
+			.Err(e) => panic e.ToString()
+		},
+		srcId,
+	)
+
+	// Moving a non-empty directory preserves descendants and rejects subtree cycles.
+	_ = match fs.CreateFile(var dev, b"/a/sub/leaf.txt") {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	_ = match fs.WriteFile(var dev, b"/a/sub/leaf.txt", 0, b"nested-ok") {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	match fs.Rename(var dev, b"/a", b"/a/sub/cycle") {
+		.Ok(_) => panic "expected InvalidInput for cycle"
+		.Err(e) => t.Equal(e.kind, FsErrorKind.InvalidInput)
+	}
+	match fs.Rename(var dev, b"/a", b"/b/victim.bin") {
+		.Ok(_) => panic "expected NotDir"
+		.Err(e) => t.Equal(e.kind, FsErrorKind.NotDir)
+	}
+	match fs.Rename(var dev, b"/b/victim.bin", b"/a") {
+		.Ok(_) => panic "expected IsDir"
+		.Err(e) => t.Equal(e.kind, FsErrorKind.IsDir)
+	}
+	match fs.Rename(var dev, b"/b", b"/a") {
+		.Ok(_) => panic "expected NotEmpty"
+		.Err(e) => t.Equal(e.kind, FsErrorKind.NotEmpty)
+	}
+
+	// Replace an empty directory atomically.
+	_ = match fs.Mkdir(var dev, b"/empty_dst") {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	match fs.Rename(var dev, b"/a", b"/empty_dst") {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+	t.Assert(!fs.Exists(b"/a"))
+	let remounted = MustMount(dev)
+	let leafOut = MakeZeroList(9)
+	let lr = match remounted.ReadFile(dev, b"/empty_dst/sub/leaf.txt", 0, leafOut.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(lr, 9)
+	t.Assert(SlicesEq(leafOut.AsSlice(), b"nested-ok"))
+
+	// Sync & SyncFile durability barrier checks.
+	let syncs0 = dev.SyncCount()
+	match remounted.Sync(var dev) {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(dev.SyncCount(), syncs0 + 1)
+	match remounted.SyncFile(var dev, b"/empty_dst/sub/leaf.txt") {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(dev.SyncCount(), syncs0 + 2)
+	match remounted.SyncFile(var dev, b"/does_not_exist") {
+		.Ok(_) => panic "expected NotFound"
+		.Err(e) => t.Equal(e.kind, FsErrorKind.NotFound)
+	}
+	dev.FailNextSync()
+	match remounted.Sync(var dev) {
+		.Ok(_) => panic "expected Io on injected sync failure"
+		.Err(e) => t.Equal(e.kind, FsErrorKind.Io)
+	}
+}

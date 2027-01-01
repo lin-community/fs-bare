@@ -1,0 +1,494 @@
+//! Directory tree and namespace operations (`Stat`, `ListDir`, PAL `ReadDir` probe/fill,
+//! `Mkdir`, `MkdirAll`, `CreateFile`, `Rename`, `Unlink`) for `FsBare`.
+@file:NoGC
+
+def FsBare {
+	/// Returns metadata for the file or directory at `path`.
+	pub fun Stat(self, path: Slice[U8]) -> FileStat ! FsError {
+		let slot = try self.ResolveInodeSlot(path)
+		let ino = self.inodes[slot]
+		.Ok(FileStat{
+			inodeId: ino.id
+			kind: ino.kind
+			size: ino.size
+			blockCount: ino.blockCount
+			parentId: ino.parentId
+			generation: ino.generation
+		})
+	}
+
+	/// Populates `dst` with child entries of directory `path`, returning the number of entries written.
+	pub fun ListDir(self, path: Slice[U8], dst: Slice[DirEntryInfo]) -> I64 ! FsError {
+		self.ListDirAt(path, 0, dst)
+	}
+
+	/// Populates `dst` with child entries of directory `path` starting at zero-based child index
+	/// `startIndex`, returning the number of entries written.
+	pub fun ListDirAt(self, path: Slice[U8], startIndex: I64, dst: Slice[DirEntryInfo]) -> I64 ! FsError {
+		if startIndex < 0 {
+			return .Err(NewFsError(.InvalidInput, "fs-bare: negative ListDirAt startIndex"))
+		}
+		let slot = try self.ResolveInodeSlot(path)
+		let dirIno = self.inodes[slot]
+		if dirIno.kind != .Dir {
+			return .Err(NewFsError(.NotDir, "fs-bare: ListDir target is not a directory"))
+		}
+		let cap = dst.Len()
+		var seen: I64 = 0
+		var written: I64 = 0
+		var i: I64 = 0
+		for i < MAX_DIR_ENTRIES {
+			let ent = self.dirs[i]
+			if ent.childInode != 0u32 && ent.parentInode == dirIno.id {
+				if seen >= startIndex && written < cap {
+					dst[written] = DirEntryInfo{
+						inodeId: ent.childInode
+						kind: ent.kind
+						nameLen: ent.nameLen
+						name: ent.name
+					}
+					written += 1
+				}
+				seen += 1
+			}
+			i += 1
+		}
+		.Ok(written)
+	}
+
+	/// Returns the exact count of direct child entries in directory `path`.
+	pub fun ReadDirCount(self, path: Slice[U8]) -> I64 ! FsError {
+		let probe = try self.ProbeDir(path)
+		.Ok(probe.entryCount)
+	}
+
+	/// Probes directory `path` in a single pass, returning entry count, raw name byte total,
+	/// and packed delimited byte size (`lin_pal_fs_readdir` probe contract).
+	pub fun ProbeDir(self, path: Slice[U8]) -> DirProbe ! FsError {
+		let slot = try self.ResolveInodeSlot(path)
+		let dirIno = self.inodes[slot]
+		if dirIno.kind != .Dir {
+			return .Err(NewFsError(.NotDir, "fs-bare: ProbeDir target is not a directory"))
+		}
+		var count: I64 = 0
+		var nameBytes: I64 = 0
+		var i: I64 = 0
+		for i < MAX_DIR_ENTRIES {
+			let ent = self.dirs[i]
+			if ent.childInode != 0u32 && ent.parentInode == dirIno.id {
+				count += 1
+				nameBytes += ent.nameLen as I64
+			}
+			i += 1
+		}
+		.Ok(DirProbe{
+			entryCount: count
+			totalNameBytes: nameBytes
+			packedBytes: nameBytes + count
+		})
+	}
+
+	/// Serializes all direct child names of directory `path` into `dst`, terminating each name
+	/// with `delimiter` (typically `0u8` or `b'\n'`), aligned with the `lin_pal_fs_readdir` contract:
+	///
+	/// - When `dst.Len() == 0` (probe mode): returns the required byte length without writing.
+	/// - When `0 < dst.Len() < needed`: returns `FsErrorKind.OutOfRange`.
+	/// - When `dst.Len() >= needed`: writes all entries into `dst` and returns `needed`.
+	pub fun ReadDirPacked(self, path: Slice[U8], delimiter: U8, dst: Slice[U8]) -> I64 ! FsError {
+		let slot = try self.ResolveInodeSlot(path)
+		let dirIno = self.inodes[slot]
+		if dirIno.kind != .Dir {
+			return .Err(NewFsError(.NotDir, "fs-bare: ReadDirPacked target is not a directory"))
+		}
+		var needed: I64 = 0
+		var i: I64 = 0
+		for i < MAX_DIR_ENTRIES {
+			let ent = self.dirs[i]
+			if ent.childInode != 0u32 && ent.parentInode == dirIno.id {
+				needed += ent.nameLen as I64 + 1
+			}
+			i += 1
+		}
+		if dst.Len() == 0 {
+			return .Ok(needed)
+		}
+		if dst.Len() < needed {
+			return .Err(NewFsError(.OutOfRange, "fs-bare: ReadDirPacked buffer too small"))
+		}
+		var off: I64 = 0
+		i = 0
+		for i < MAX_DIR_ENTRIES {
+			let ent = self.dirs[i]
+			if ent.childInode != 0u32 && ent.parentInode == dirIno.id {
+				let n = ent.nameLen as I64
+				var k: I64 = 0
+				for k < n {
+					dst[off + k] = ent.name[k]
+					k += 1
+				}
+				dst[off + n] = delimiter
+				off += n + 1
+			}
+			i += 1
+		}
+		.Ok(off)
+	}
+
+	fun CreateEntryResolved[D](
+		var self,
+		var dev: D,
+		parentInode: U32,
+		nameArr: Array[U8, 52],
+		nameLen: I64,
+		kind: InodeKind,
+	) -> U32 ! FsError where D: BlockDevice {
+		if self.FindDirEntrySlot(parentInode, nameArr.AsSlice()[0..nameLen]) >= 0 {
+			return .Err(NewFsError(.AlreadyExists, "fs-bare: entry already exists"))
+		}
+		let inoSlot = self.FindFreeInodeSlot()
+		if inoSlot < 0 {
+			return .Err(NewFsError(.NoSpace, "fs-bare: inode table full"))
+		}
+		let dirSlot = self.FindFreeDirSlot()
+		if dirSlot < 0 {
+			return .Err(NewFsError(.NoSpace, "fs-bare: directory table full"))
+		}
+
+		let newId = self.nextInodeId
+		var newIno = Inode.Empty()
+		newIno.id = newId
+		newIno.kind = kind
+		newIno.parentId = parentInode
+		newIno.generation = self.generation + 1u64
+
+		var newEnt = DirEntry.Empty()
+		newEnt.parentInode = parentInode
+		newEnt.childInode = newId
+		newEnt.kind = kind
+		newEnt.nameLen = nameLen as U8
+		newEnt.name = nameArr
+
+		let savedIno = self.inodes[inoSlot]
+		let savedDir = self.dirs[dirSlot]
+		self.inodes[inoSlot] = newIno
+		self.dirs[dirSlot] = newEnt
+
+		var nextBm = self.bitmap
+		let emptyFree: Array[U32, 16] = Array.Zero()
+		let shard0 = inoSlot < INODES_PER_BLOCK
+		match self.CommitMetadata(var dev, var nextBm, newId + 1u32, shard0, !shard0, true, emptyFree, 0) {
+			.Ok(_) => .Ok(newId)
+			.Err(e) => {
+				self.inodes[inoSlot] = savedIno
+				self.dirs[dirSlot] = savedDir
+				.Err(e)
+			}
+		}
+	}
+
+	/// Creates a new directory at `path`, returning its assigned inode ID.
+	pub fun Mkdir[D](var self, var dev: D, path: Slice[U8]) -> U32 ! FsError where D: BlockDevice {
+		let rp = try self.ResolveParent(path)
+		let nameArr = CopyNameArray(path, rp.nameOff, rp.nameLen)
+		self.CreateEntryResolved(var dev, rp.parentInode, nameArr, rp.nameLen, .Dir)
+	}
+
+	/// Atomically creates `path` and any missing parent directories (idempotent for existing directories).
+	/// Returns the final directory's inode ID.
+	pub fun MkdirAll[D](var self, var dev: D, path: Slice[U8]) -> U32 ! FsError where D: BlockDevice {
+		if !self.mounted {
+			return .Err(NewFsError(.NotMounted, "fs-bare: filesystem is not mounted"))
+		}
+		_ = try ValidatePath(path)
+		let n = path.Len()
+		var pos: I64 = 1
+		for pos < n && path[pos] == b'/' {
+			pos += 1
+		}
+		if pos == n {
+			return .Ok(ROOT_INODE_ID)
+		}
+
+		var curInode: U32 = ROOT_INODE_ID
+		var curSlot: I64 = 0
+		var createdInoSlots: Array[I64, 62] = Array.Zero()
+		var createdDirSlots: Array[I64, 62] = Array.Zero()
+		var createdCount: I64 = 0
+		var nextId = self.nextInodeId
+		var inode0Dirty = false
+		var inode1Dirty = false
+		var creating = false
+
+		for pos < n {
+			let start = pos
+			for pos < n && path[pos] != b'/' {
+				pos += 1
+			}
+			let compLen = pos - start
+			let comp = path[start..pos]
+			for pos < n && path[pos] == b'/' {
+				pos += 1
+			}
+
+			if !creating {
+				if self.inodes[curSlot].kind != .Dir {
+					return .Err(NewFsError(.NotDir, "fs-bare: path prefix is not a directory"))
+				}
+				let existingDir = self.FindDirEntrySlot(curInode, comp)
+				if existingDir >= 0 {
+					let childId = self.dirs[existingDir].childInode
+					let childSlot = self.FindInodeSlot(childId)
+					if childSlot < 0 {
+						return .Err(NewFsError(.Corrupt, "fs-bare: dangling directory entry"))
+					}
+					if self.inodes[childSlot].kind != .Dir {
+						return .Err(NewFsError(.NotDir, "fs-bare: path component is not a directory"))
+					}
+					curInode = childId
+					curSlot = childSlot
+					continue
+				}
+				creating = true
+			}
+
+			let inoSlot = self.FindFreeInodeSlot()
+			let dirSlot = self.FindFreeDirSlot()
+			if inoSlot < 0 || dirSlot < 0 {
+				var r: I64 = 0
+				for r < createdCount {
+					self.inodes[createdInoSlots[r]] = Inode.Empty()
+					self.dirs[createdDirSlots[r]] = DirEntry.Empty()
+					r += 1
+				}
+				if inoSlot < 0 {
+					return .Err(NewFsError(.NoSpace, "fs-bare: inode table full"))
+				}
+				return .Err(NewFsError(.NoSpace, "fs-bare: directory table full"))
+			}
+
+			let newId = nextId
+			nextId += 1u32
+			var newIno = Inode.Empty()
+			newIno.id = newId
+			newIno.kind = .Dir
+			newIno.parentId = curInode
+			newIno.generation = self.generation + 1u64
+
+			var newEnt = DirEntry.Empty()
+			newEnt.parentInode = curInode
+			newEnt.childInode = newId
+			newEnt.kind = .Dir
+			newEnt.nameLen = compLen as U8
+			newEnt.name = CopyNameArray(path, start, compLen)
+
+			self.inodes[inoSlot] = newIno
+			self.dirs[dirSlot] = newEnt
+			createdInoSlots[createdCount] = inoSlot
+			createdDirSlots[createdCount] = dirSlot
+			createdCount += 1
+			if inoSlot < INODES_PER_BLOCK {
+				inode0Dirty = true
+			} else {
+				inode1Dirty = true
+			}
+			curInode = newId
+			curSlot = inoSlot
+		}
+
+		if createdCount == 0 {
+			return .Ok(curInode)
+		}
+
+		var nextBm = self.bitmap
+		let emptyFree: Array[U32, 16] = Array.Zero()
+		match self.CommitMetadata(var dev, var nextBm, nextId, inode0Dirty, inode1Dirty, true, emptyFree, 0) {
+			.Ok(_) => .Ok(curInode)
+			.Err(e) => {
+				var r: I64 = 0
+				for r < createdCount {
+					self.inodes[createdInoSlots[r]] = Inode.Empty()
+					self.dirs[createdDirSlots[r]] = DirEntry.Empty()
+					r += 1
+				}
+				.Err(e)
+			}
+		}
+	}
+
+	/// Creates a new empty regular file at `path`, returning its assigned inode ID.
+	pub fun CreateFile[D](var self, var dev: D, path: Slice[U8]) -> U32 ! FsError where D: BlockDevice {
+		let rp = try self.ResolveParent(path)
+		let nameArr = CopyNameArray(path, rp.nameOff, rp.nameLen)
+		self.CreateEntryResolved(var dev, rp.parentInode, nameArr, rp.nameLen, .File)
+	}
+
+	/// Atomically renames or moves a file or directory from `oldPath` to `newPath`.
+	///
+	/// Follows POSIX/PAL replacement semantics:
+	/// - Renaming an entry onto itself is a no-op.
+	/// - Moving a directory into its own subtree is rejected with `FsErrorKind.InvalidInput`.
+	/// - Replacing an existing regular file with a regular file releases the replaced file's blocks atomically.
+	/// - Replacing an existing empty directory with a directory succeeds atomically; non-empty target returns `FsErrorKind.NotEmpty`.
+	/// - Type mismatches return `FsErrorKind.NotDir` (dir over file) or `FsErrorKind.IsDir` (file over dir).
+	pub fun Rename[D](
+		var self,
+		var dev: D,
+		oldPath: Slice[U8],
+		newPath: Slice[U8],
+	) -> Unit ! FsError where D: BlockDevice {
+		let oldRp = try self.ResolveParent(oldPath)
+		let newRp = try self.ResolveParent(newPath)
+
+		let oldName = oldPath[oldRp.nameOff..oldRp.nameOff + oldRp.nameLen]
+		let newName = newPath[newRp.nameOff..newRp.nameOff + newRp.nameLen]
+
+		let oldDirSlot = self.FindDirEntrySlot(oldRp.parentInode, oldName)
+		if oldDirSlot < 0 {
+			return .Err(NewFsError(.NotFound, "fs-bare: rename source not found"))
+		}
+		let oldChildId = self.dirs[oldDirSlot].childInode
+		let oldInoSlot = self.FindInodeSlot(oldChildId)
+		if oldInoSlot < 0 {
+			return .Err(NewFsError(.Corrupt, "fs-bare: dangling source directory entry in rename"))
+		}
+		let oldIno = self.inodes[oldInoSlot]
+
+		if oldRp.parentInode == newRp.parentInode && PathSlicesEqual(oldName, newName) {
+			return .Ok(.())
+		}
+		if oldIno.kind == .Dir && self.IsAncestorDir(oldIno.id, newRp.parentInode) {
+			return .Err(NewFsError(.InvalidInput, "fs-bare: cannot rename directory into its own subtree"))
+		}
+
+		let newDirSlot = self.FindDirEntrySlot(newRp.parentInode, newName)
+		var pendingFree: Array[U32, 16] = Array.Zero()
+		var pendingFreeCount: I64 = 0
+		var newInoSlot: I64 = -1
+
+		if newDirSlot >= 0 {
+			let targetId = self.dirs[newDirSlot].childInode
+			if targetId == oldIno.id {
+				return .Ok(.())
+			}
+			newInoSlot = self.FindInodeSlot(targetId)
+			if newInoSlot < 0 {
+				return .Err(NewFsError(.Corrupt, "fs-bare: dangling target directory entry in rename"))
+			}
+			let targetIno = self.inodes[newInoSlot]
+			if oldIno.kind == .Dir && targetIno.kind != .Dir {
+				return .Err(NewFsError(.NotDir, "fs-bare: cannot overwrite non-directory with directory"))
+			}
+			if oldIno.kind != .Dir && targetIno.kind == .Dir {
+				return .Err(NewFsError(.IsDir, "fs-bare: cannot overwrite directory with non-directory"))
+			}
+			if targetIno.kind == .Dir && self.DirHasChildren(targetIno.id) {
+				return .Err(NewFsError(.NotEmpty, "fs-bare: cannot overwrite non-empty directory"))
+			}
+			var bi: I64 = 0
+			for bi < targetIno.blockCount as I64 {
+				pendingFree[pendingFreeCount] = targetIno.blocks[bi]
+				pendingFreeCount += 1
+				bi += 1
+			}
+		}
+
+		let savedOldIno = self.inodes[oldInoSlot]
+		let savedOldDir = self.dirs[oldDirSlot]
+		let savedNewIno = if newInoSlot >= 0 {
+			self.inodes[newInoSlot]
+		} else {
+			Inode.Empty()
+		}
+		let savedNewDir = if newDirSlot >= 0 {
+			self.dirs[newDirSlot]
+		} else {
+			DirEntry.Empty()
+		}
+
+		if newInoSlot >= 0 {
+			self.inodes[newInoSlot] = Inode.Empty()
+			self.dirs[newDirSlot] = DirEntry.Empty()
+		}
+
+		var movedIno = savedOldIno
+		movedIno.parentId = newRp.parentInode
+		movedIno.generation = self.generation + 1u64
+		self.inodes[oldInoSlot] = movedIno
+
+		var movedDir = savedOldDir
+		movedDir.parentInode = newRp.parentInode
+		movedDir.nameLen = newRp.nameLen as U8
+		movedDir.name = CopyNameArray(newPath, newRp.nameOff, newRp.nameLen)
+		self.dirs[oldDirSlot] = movedDir
+
+		let inode0Dirty = oldInoSlot < INODES_PER_BLOCK || (newInoSlot >= 0 && newInoSlot < INODES_PER_BLOCK)
+		let inode1Dirty = oldInoSlot >= INODES_PER_BLOCK || newInoSlot >= INODES_PER_BLOCK
+
+		var nextBm = self.bitmap
+		match self.CommitMetadata(
+			var dev,
+			var nextBm,
+			self.nextInodeId,
+			inode0Dirty,
+			inode1Dirty,
+			true,
+			pendingFree,
+			pendingFreeCount,
+		) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => {
+				self.inodes[oldInoSlot] = savedOldIno
+				self.dirs[oldDirSlot] = savedOldDir
+				if newInoSlot >= 0 {
+					self.inodes[newInoSlot] = savedNewIno
+					self.dirs[newDirSlot] = savedNewDir
+				}
+				.Err(e)
+			}
+		}
+	}
+
+	/// Removes a regular file or empty directory at `path`, releasing its inode and data blocks atomically.
+	pub fun Unlink[D](var self, var dev: D, path: Slice[U8]) -> Unit ! FsError where D: BlockDevice {
+		let rp = try self.ResolveParent(path)
+		let name = path[rp.nameOff..rp.nameOff + rp.nameLen]
+		let dirSlot = self.FindDirEntrySlot(rp.parentInode, name)
+		if dirSlot < 0 {
+			return .Err(NewFsError(.NotFound, "fs-bare: unlink target not found"))
+		}
+		let childId = self.dirs[dirSlot].childInode
+		let inoSlot = self.FindInodeSlot(childId)
+		if inoSlot < 0 {
+			return .Err(NewFsError(.Corrupt, "fs-bare: dangling directory entry in unlink"))
+		}
+		let ino = self.inodes[inoSlot]
+		if ino.kind == .Dir && self.DirHasChildren(ino.id) {
+			return .Err(NewFsError(.NotEmpty, "fs-bare: cannot unlink non-empty directory"))
+		}
+
+		var pendingFree: Array[U32, 16] = Array.Zero()
+		var pendingFreeCount: I64 = 0
+		var bi: I64 = 0
+		for bi < ino.blockCount as I64 {
+			pendingFree[pendingFreeCount] = ino.blocks[bi]
+			pendingFreeCount += 1
+			bi += 1
+		}
+
+		let savedIno = self.inodes[inoSlot]
+		let savedDir = self.dirs[dirSlot]
+		self.inodes[inoSlot] = Inode.Empty()
+		self.dirs[dirSlot] = DirEntry.Empty()
+
+		var nextBm = self.bitmap
+		let shard0 = inoSlot < INODES_PER_BLOCK
+		match self.CommitMetadata(var dev, var nextBm, self.nextInodeId, shard0, !shard0, true, pendingFree, pendingFreeCount) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => {
+				self.inodes[inoSlot] = savedIno
+				self.dirs[dirSlot] = savedDir
+				.Err(e)
+			}
+		}
+	}
+}

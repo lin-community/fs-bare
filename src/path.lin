@@ -1,0 +1,149 @@
+//! Zero-GC absolute path validation, long-component checks, and canonical path
+//! normalization helpers for `fs-bare` (`--bare` compatible).
+@file:NoGC
+
+/// Maximum accepted raw path byte length for validation and normalization.
+pub const MAX_PATH_LEN: I64 = 4096
+
+/// Validates a single path component (`1 ..= MAX_NAME_LEN` bytes; rejects `.`, `..`, NUL, and `'/'`).
+pub fun ValidatePathComponent(comp: Slice[U8]) -> Unit ! FsError {
+	let n = comp.Len()
+	if n == 0 {
+		return .Err(NewFsError(.InvalidInput, "fs-bare: empty path component"))
+	}
+	if n > MAX_NAME_LEN {
+		return .Err(NewFsError(.NameTooLong, "fs-bare: path component exceeds 52 bytes"))
+	}
+	if (n == 1 && comp[0] == b'.') || (n == 2 && comp[0] == b'.' && comp[1] == b'.') {
+		return .Err(NewFsError(.InvalidInput, "fs-bare: '.' and '..' path components are forbidden"))
+	}
+	var i: I64 = 0
+	for i < n {
+		let b = comp[i]
+		if b == 0u8 || b == b'/' {
+			return .Err(NewFsError(.InvalidInput, "fs-bare: invalid NUL or '/' inside path component"))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Validates an absolute path and returns its canonical normalized byte length (`>= 1`).
+///
+/// Rejects empty or relative paths, paths longer than `MAX_PATH_LEN`, NUL bytes,
+/// `.` or `..` components, and any component exceeding `MAX_NAME_LEN` (52 bytes)
+/// with `FsErrorKind.NameTooLong`.
+pub fun ValidatePath(path: Slice[U8]) -> I64 ! FsError {
+	let n = path.Len()
+	if n == 0 || path[0] != b'/' {
+		return .Err(NewFsError(.InvalidInput, "fs-bare: path must start with '/'"))
+	}
+	if n > MAX_PATH_LEN {
+		return .Err(NewFsError(.InvalidInput, "fs-bare: path exceeds MAX_PATH_LEN"))
+	}
+	var normLen: I64 = 0
+	var pos: I64 = 0
+	for pos < n {
+		for pos < n && path[pos] == b'/' {
+			pos += 1
+		}
+		if pos >= n {
+			break
+		}
+		let start = pos
+		for pos < n && path[pos] != b'/' {
+			pos += 1
+		}
+		let comp = path[start..pos]
+		try ValidatePathComponent(comp)
+		normLen += 1 + comp.Len()
+	}
+	if normLen == 0 {
+		return .Ok(1)
+	}
+	.Ok(normLen)
+}
+
+/// Validates `path` and writes its canonical slash-collapsed, trailing-slash-trimmed
+/// absolute form into `dst`, returning the number of bytes written (`>= 1`).
+///
+/// Returns `FsErrorKind.OutOfRange` if `dst.Len()` is smaller than the normalized length.
+pub fun NormalizePath(path: Slice[U8], dst: Slice[U8]) -> I64 ! FsError {
+	let needed = try ValidatePath(path)
+	if dst.Len() < needed {
+		return .Err(NewFsError(.OutOfRange, "fs-bare: NormalizePath destination buffer too small"))
+	}
+	let n = path.Len()
+	var outPos: I64 = 0
+	var pos: I64 = 0
+	for pos < n {
+		for pos < n && path[pos] == b'/' {
+			pos += 1
+		}
+		if pos >= n {
+			break
+		}
+		let start = pos
+		for pos < n && path[pos] != b'/' {
+			pos += 1
+		}
+		let compLen = pos - start
+		dst[outPos] = b'/'
+		outPos += 1
+		try CopyBytes(dst, outPos, path, start, compLen)
+		outPos += compLen
+	}
+	if outPos == 0 {
+		dst[0] = b'/'
+		return .Ok(1)
+	}
+	.Ok(outPos)
+}
+
+/// Counts the number of path components in a validated absolute path (`0` for `"/"`).
+pub fun PathDepth(path: Slice[U8]) -> I64 ! FsError {
+	_ = try ValidatePath(path)
+	let n = path.Len()
+	var depth: I64 = 0
+	var pos: I64 = 0
+	for pos < n {
+		for pos < n && path[pos] == b'/' {
+			pos += 1
+		}
+		if pos >= n {
+			break
+		}
+		for pos < n && path[pos] != b'/' {
+			pos += 1
+		}
+		depth += 1
+	}
+	.Ok(depth)
+}
+
+/// Byte-for-byte equality check for two byte slices.
+fun PathSlicesEqual(a: Slice[U8], b: Slice[U8]) -> Bool {
+	let n = a.Len()
+	if n != b.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < n {
+		if a[i] != b[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+/// Copies a validated path component (`len <= MAX_NAME_LEN`) into a fixed 52-byte name array.
+fun CopyNameArray(src: Slice[U8], off: I64, len: I64) -> Array[U8, 52] {
+	var nameArr: Array[U8, 52] = Array.Zero()
+	var k: I64 = 0
+	for k < len && k < MAX_NAME_LEN {
+		nameArr[k] = src[off + k]
+		k += 1
+	}
+	nameArr
+}

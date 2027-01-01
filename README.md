@@ -6,11 +6,17 @@ Zero-GC, 100% safe pure-Lin bare-metal Copy-on-Write (COW) block filesystem desi
 
 ## Architecture & Zero-Duplication Layering
 
-- **Core (`@file:NoGC`, `--bare` clean, zero external dependencies)**:
-  - `src/device.lin`: Zero-dependency `BlockDevice` DIP trait (`BlockSize`, `BlockCount`, `ReadBlock`, `WriteBlock`, `Sync`) plus deterministic fault-injecting `MemoryBlockDevice` (`FailAfterNWrites`, `FailAfterNWritesTorn`, `FailNextSync`, `CorruptByte`).
+- **Core (`@file:NoGC`, `--bare` clean, zero external dependencies, every file `<= 600` lines)**:
+  - `src/error.lin`: Structured `FsError`/`FsErrorKind` types and overflow-safe little-endian wire helpers.
   - `src/crc32c.lin`: 100% safe Slicing-by-8 Castagnoli CRC32C (RFC 3720 / iSCSI) using 8 fixed `Array[U32, 256]` `.rodata` tables (8 KiB) with zero heap allocations.
-  - `src/core.lin`: Superblock, allocation bitmap + bad-block skip list, sharded inode table (per-block CRC32C), and directory table codecs.
-  - `src/fs.lin`: Power-loss atomic dual-slot COW filesystem (`FsBare`).
+  - `src/device.lin`: Zero-dependency `BlockDevice` DIP trait (`BlockSize`, `BlockCount`, `ReadBlock`, `WriteBlock`, `Sync`) plus deterministic fault-injecting `MemoryBlockDevice` (`FailAfterNWrites`, `FailAfterNWritesTorn`, `FailNextSync`, `CorruptByte`).
+  - `src/superblock.lin`: On-disk format constants, `InodeKind`, dual-slot `Superblock` codec, and `BitmapState` block allocator with persistent bad-block skip list.
+  - `src/metadata.lin`: Sharded `Inode` table codec (per-block CRC32C), `DirEntry` table codec, and VFS summary records (`FileStat`, `DirEntryInfo`, `DirProbe`, `PathParentInfo`).
+  - `src/path.lin`: Zero-GC path validation (`ValidatePathComponent`, `ValidatePath`), canonical normalization (`NormalizePath`), and depth helpers (`PathDepth`).
+  - `src/fs.lin`: Power-loss atomic dual-slot COW core (`FsBare`: `Format`, `Mount`, `Sync`, `MarkBadBlock`, and transaction commit).
+  - `src/fs_resolve.lin`: Multi-level nested path resolution helpers (`Exists`, `IsDir`, `IsFile`, `ResolveInodeId`, `StatByInode`, `ResolveParentInfo`, `SyncFile`).
+  - `src/fs_dir.lin`: Directory and namespace operations (`Stat`, `ListDir`, `ListDirAt`, `ReadDirCount`, `ProbeDir`, `ReadDirPacked`, `Mkdir`, `MkdirAll`, `CreateFile`, `Rename`, `Unlink`).
+  - `src/fs_file.lin`: Regular file COW I/O operations (`WriteFile`, `ReadFile`, `Truncate`).
 - **Hosted Adapter (`@file:When(BuildTarget.HAS_FS)`)**:
   - `src/host_storage.lin`: Bridges `lin-community/storage` (`storage.PageIo` and `storage.FilePageIo`) to `fs-bare`'s `BlockDevice` trait (`PageIoBlockDevice[P]` and `OpenHostFileBlockDevice`), keeping the core 100% `--bare` compatible while reusing `storage` on hosted OS targets.
 
@@ -19,14 +25,17 @@ Zero-GC, 100% safe pure-Lin bare-metal Copy-on-Write (COW) block filesystem desi
 - **Dual-Slot Atomic COW Superblocks**: Blocks `0` and `1` alternate on every commit with monotonically increasing generation counters and trailing CRC32C checksums. New data and metadata blocks are always allocated into strictly disjoint free blocks and `Sync`ed before toggling the inactive superblock slot.
 - **End-to-End CRC32C Integrity**: Superblocks, bitmap/bad-block tables, inode shards, directory tables, and every individual 4 KiB file data block carry CRC32C checksums. `Mount` automatically falls back to the alternate superblock slot if the newest slot or any referenced metadata block is torn or bit-flipped.
 - **Bitmap Block Allocator & Bad-Block Skip List**: Tracks up to `30,432` 4 KiB blocks and `64` persistent bad-block entries (`MarkBadBlock`, `IsBadBlock`, `BadBlockCount`); the allocator skips bad blocks permanently.
-- **Directory Tree & File Operations**: `Format`, `Mount`, `Mkdir`, `CreateFile`, `WriteFile`, `ReadFile`, `Truncate`, `Unlink`, `ListDir`, and `Stat` with strict overflow-safe bounds checks and path validation (rejecting `.`, `..`, NUL bytes, and non-absolute paths).
-- **Power-Loss Crash Verification**: Verified with 1,000 randomized power-loss & torn-write crash-recovery rounds against a ground-truth model with zero block leaks and 100% metadata/data integrity.
+- **PAL-47-Aligned VFS Operations**:
+  - Full directory tree & file lifecycle: `Format`, `Mount`, `Sync`, `SyncFile`, `Mkdir`, `MkdirAll`, `CreateFile`, `WriteFile`, `ReadFile`, `Truncate`, `Rename` (atomic POSIX replacement with cycle & type checks), `Unlink`, `Stat`, and `StatByInode`.
+  - Multi-level path resolution & normalization: `ValidatePathComponent`, `ValidatePath`, `NormalizePath`, `PathDepth`, `Exists`, `IsDir`, `IsFile`, `ResolveInodeId`, and `ResolveParentInfo` with strict overflow-safe bounds checks (rejecting `.`, `..`, NUL bytes, non-absolute paths, and components `> 52` bytes).
+  - PAL `readdir` probe/fill contract: `ListDir`, paginated `ListDirAt`, `ReadDirCount`, `ProbeDir`, and two-phase `ReadDirPacked` (probe required byte length with empty slice, then fill delimited names).
+- **Power-Loss Crash Verification**: Verified with 1,000 randomized power-loss & torn-write crash-recovery rounds plus deterministic fault-injection sweeps across `Rename`, `MkdirAll`, dual-slot metadata corruption fallback, and minimal 16-block full-volume boundaries with zero block leaks and 100% metadata/data integrity.
 
 ## Usage
 
 ```toml
 [dependencies]
-fs_bare = { pkg = "lin-community/fs-bare", version = ">=0.1.1" }
+fs_bare = { pkg = "lin-community/fs-bare", version = ">=0.2.0" }
 ```
 
 ```lin
@@ -35,13 +44,15 @@ import fs_bare
 fun BareSmoke(backing: Slice[U8]) -> I64 ! fs_bare.FsError {
 	var dev = try fs_bare.MemoryBlockDevice.New(backing, fs_bare.FS_BLOCK_SIZE)
 	var fs = try fs_bare.FsBare.Format(var dev)
-	_ = try fs.Mkdir(var dev, b"/etc")
-	_ = try fs.CreateFile(var dev, b"/etc/init.cfg")
-	_ = try fs.WriteFile(var dev, b"/etc/init.cfg", 0, b"mode=bare")
+	_ = try fs.MkdirAll(var dev, b"/etc/app")
+	_ = try fs.CreateFile(var dev, b"/etc/app/init.tmp")
+	_ = try fs.WriteFile(var dev, b"/etc/app/init.tmp", 0, b"mode=bare")
+	try fs.Rename(var dev, b"/etc/app/init.tmp", b"/etc/app/init.cfg")
+	try fs.Sync(var dev)
 
 	var out: Array[U8, 16] = Array.Zero()
 	let mounted = try fs_bare.FsBare.Mount(dev)
-	mounted.ReadFile(dev, b"/etc/init.cfg", 0, out.AsSlice())
+	mounted.ReadFile(dev, b"/etc/app/init.cfg", 0, out.AsSlice())
 }
 ```
 

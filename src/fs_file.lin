@@ -1,0 +1,275 @@
+//! Regular file data I/O operations (`WriteFile`, `ReadFile`, `Truncate`) for `FsBare`.
+@file:NoGC
+
+def FsBare {
+	/// Writes `data` into the regular file at `path` starting at `offset` using full COW
+	/// block allocation and per-block CRC32C protection. Returns bytes written.
+	pub fun WriteFile[D](
+		var self,
+		var dev: D,
+		path: Slice[U8],
+		offset: I64,
+		data: Slice[U8],
+	) -> I64 ! FsError where D: BlockDevice {
+		if offset < 0 {
+			return .Err(NewFsError(.InvalidInput, "fs-bare: negative write offset"))
+		}
+		let slot = try self.ResolveInodeSlot(path)
+		let curIno = self.inodes[slot]
+		if curIno.kind != .File {
+			return .Err(NewFsError(.IsDir, "fs-bare: cannot write to a directory"))
+		}
+		let writeLen = data.Len()
+		if offset > MAX_FILE_SIZE || writeLen > MAX_FILE_SIZE - offset {
+			return .Err(NewFsError(.FileTooLarge, "fs-bare: write exceeds maximum file size (48 KiB)"))
+		}
+		if writeLen == 0 {
+			return .Ok(0)
+		}
+
+		let endPos = offset + writeLen
+		let oldSize = curIno.size as I64
+		let newSize = if endPos > oldSize { endPos } else { oldSize }
+		let newBlockCount = (newSize + FS_BLOCK_SIZE - 1) / FS_BLOCK_SIZE
+		let oldBlockCount = curIno.blockCount as I64
+
+		var nextBm = self.bitmap
+		var nextIno = curIno
+		nextIno.size = newSize as U32
+		nextIno.blockCount = newBlockCount as U8
+		nextIno.generation = self.generation + 1u64
+
+		var pendingFree: Array[U32, 16] = Array.Zero()
+		var pendingFreeCount: I64 = 0
+		var cursor = self.allocCursor
+
+		let firstTouch = offset / FS_BLOCK_SIZE
+		let lastTouch = (endPos - 1) / FS_BLOCK_SIZE
+
+		var bi: I64 = 0
+		for bi < newBlockCount {
+			let isGapNew = bi >= oldBlockCount && bi < firstTouch
+			let isTouched = bi >= firstTouch && bi <= lastTouch
+			if isGapNew {
+				var blockBuf: Array[U8, 4096] = Array.Zero()
+				let freshBlk = try nextBm.AllocBlock(cursor)
+				cursor = freshBlk + 1
+				try dev.WriteBlock(freshBlk, blockBuf.AsSlice())
+				nextIno.blocks[bi] = freshBlk as U32
+				nextIno.blockCrcs[bi] = Crc32c(blockBuf.AsSlice())
+			} else if isTouched {
+				let blkStart = bi * FS_BLOCK_SIZE
+				let blkEnd = blkStart + FS_BLOCK_SIZE
+				let ovStart = if offset > blkStart { offset } else { blkStart }
+				let ovEnd = if endPos < blkEnd { endPos } else { blkEnd }
+				let copyLen = ovEnd - ovStart
+				let fullOverwrite = copyLen == FS_BLOCK_SIZE
+
+				if fullOverwrite {
+					if bi < oldBlockCount {
+						pendingFree[pendingFreeCount] = curIno.blocks[bi]
+						pendingFreeCount += 1
+					}
+					let srcStart = ovStart - offset
+					let blockSlice = data[srcStart..srcStart + FS_BLOCK_SIZE]
+					let freshBlk = try nextBm.AllocBlock(cursor)
+					cursor = freshBlk + 1
+					try dev.WriteBlock(freshBlk, blockSlice)
+					nextIno.blocks[bi] = freshBlk as U32
+					nextIno.blockCrcs[bi] = Crc32c(blockSlice)
+				} else {
+					var blockBuf: Array[U8, 4096] = Array.Zero()
+					if bi < oldBlockCount {
+						let oldBlk = curIno.blocks[bi] as I64
+						try dev.ReadBlock(oldBlk, blockBuf.AsSlice())
+						if Crc32c(blockBuf.AsSlice()) != curIno.blockCrcs[bi] {
+							return .Err(NewFsError(.Corrupt, "fs-bare: existing file data block failed CRC32C"))
+						}
+						pendingFree[pendingFreeCount] = curIno.blocks[bi]
+						pendingFreeCount += 1
+					}
+					try CopyBytes(blockBuf.AsSlice(), ovStart - blkStart, data, ovStart - offset, copyLen)
+					let freshBlk = try nextBm.AllocBlock(cursor)
+					cursor = freshBlk + 1
+					try dev.WriteBlock(freshBlk, blockBuf.AsSlice())
+					nextIno.blocks[bi] = freshBlk as U32
+					nextIno.blockCrcs[bi] = Crc32c(blockBuf.AsSlice())
+				}
+			}
+			bi += 1
+		}
+
+		let savedIno = self.inodes[slot]
+		self.inodes[slot] = nextIno
+		let shard0 = slot < INODES_PER_BLOCK
+		match self.CommitMetadata(
+			var dev,
+			var nextBm,
+			self.nextInodeId,
+			shard0,
+			!shard0,
+			false,
+			pendingFree,
+			pendingFreeCount,
+		) {
+			.Ok(_) => .Ok(writeLen)
+			.Err(e) => {
+				self.inodes[slot] = savedIno
+				.Err(e)
+			}
+		}
+	}
+
+	/// Reads up to `dst.Len()` bytes from the file at `path` starting at `offset`,
+	/// verifying the per-block CRC32C of every read block. Returns bytes read (`0` at EOF).
+	pub fun ReadFile[D](
+		self,
+		dev: D,
+		path: Slice[U8],
+		offset: I64,
+		dst: Slice[U8],
+	) -> I64 ! FsError where D: BlockDevice {
+		if offset < 0 {
+			return .Err(NewFsError(.InvalidInput, "fs-bare: negative read offset"))
+		}
+		let slot = try self.ResolveInodeSlot(path)
+		let ino = self.inodes[slot]
+		if ino.kind != .File {
+			return .Err(NewFsError(.IsDir, "fs-bare: cannot read from a directory"))
+		}
+		let fileSize = ino.size as I64
+		if offset >= fileSize || dst.Len() == 0 {
+			return .Ok(0)
+		}
+		let avail = fileSize - offset
+		let toRead = if dst.Len() < avail { dst.Len() } else { avail }
+
+		var done: I64 = 0
+		for done < toRead {
+			let curPos = offset + done
+			let bi = curPos / FS_BLOCK_SIZE
+			if bi >= ino.blockCount as I64 {
+				return .Err(NewFsError(.Corrupt, "fs-bare: inode size exceeds allocated blockCount"))
+			}
+			let blkId = ino.blocks[bi] as I64
+			let inBlkOff = curPos % FS_BLOCK_SIZE
+			let blkRem = FS_BLOCK_SIZE - inBlkOff
+			let rem = toRead - done
+			let chunk = if rem < blkRem { rem } else { blkRem }
+			if inBlkOff == 0 && chunk == FS_BLOCK_SIZE {
+				let target = dst[done..done + FS_BLOCK_SIZE]
+				try dev.ReadBlock(blkId, target)
+				if Crc32c(target) != ino.blockCrcs[bi] {
+					ZeroSlice(target)
+					return .Err(NewFsError(.Corrupt, "fs-bare: file data block CRC32C mismatch"))
+				}
+			} else {
+				var blockBuf: Array[U8, 4096] = Array.Zero()
+				try dev.ReadBlock(blkId, blockBuf.AsSlice())
+				if Crc32c(blockBuf.AsSlice()) != ino.blockCrcs[bi] {
+					return .Err(NewFsError(.Corrupt, "fs-bare: file data block CRC32C mismatch"))
+				}
+				try CopyBytes(dst, done, blockBuf.AsSlice(), inBlkOff, chunk)
+			}
+			done += chunk
+		}
+		.Ok(done)
+	}
+
+	/// Resizes the file at `path` to `newSize` bytes (zero-extending when growing, releasing tail blocks when shrinking).
+	pub fun Truncate[D](var self, var dev: D, path: Slice[U8], newSize: I64) -> Unit ! FsError where D: BlockDevice {
+		if newSize < 0 || newSize > MAX_FILE_SIZE {
+			return .Err(NewFsError(.FileTooLarge, "fs-bare: truncate size out of range [0, 49152]"))
+		}
+		let slot = try self.ResolveInodeSlot(path)
+		let curIno = self.inodes[slot]
+		if curIno.kind != .File {
+			return .Err(NewFsError(.IsDir, "fs-bare: cannot truncate a directory"))
+		}
+		let oldSize = curIno.size as I64
+		if newSize == oldSize {
+			return .Ok(.())
+		}
+
+		let oldBc = curIno.blockCount as I64
+		let newBc = if newSize == 0 {
+			0
+		} else {
+			(newSize + FS_BLOCK_SIZE - 1) / FS_BLOCK_SIZE
+		}
+
+		var nextBm = self.bitmap
+		var nextIno = curIno
+		nextIno.size = newSize as U32
+		nextIno.blockCount = newBc as U8
+		nextIno.generation = self.generation + 1u64
+
+		var pendingFree: Array[U32, 16] = Array.Zero()
+		var pendingFreeCount: I64 = 0
+		var blockBuf: Array[U8, 4096] = Array.Zero()
+		var cursor = self.allocCursor
+
+		if newSize < oldSize {
+			// Free completely dropped tail blocks.
+			var bi = newBc
+			for bi < oldBc {
+				pendingFree[pendingFreeCount] = curIno.blocks[bi]
+				pendingFreeCount += 1
+				nextIno.blocks[bi] = 0u32
+				nextIno.blockCrcs[bi] = 0u32
+				bi += 1
+			}
+			// Zero-pad the tail of the new last partial block via COW so stale bytes never leak on later growth.
+			let tailMod = newSize % FS_BLOCK_SIZE
+			if newBc > 0 && tailMod != 0 {
+				let lastIdx = newBc - 1
+				let oldBlk = curIno.blocks[lastIdx] as I64
+				try dev.ReadBlock(oldBlk, blockBuf.AsSlice())
+				if Crc32c(blockBuf.AsSlice()) != curIno.blockCrcs[lastIdx] {
+					return .Err(NewFsError(.Corrupt, "fs-bare: tail block failed CRC32C during truncate"))
+				}
+				ZeroSlice(blockBuf.AsSlice()[tailMod..FS_BLOCK_SIZE])
+				let freshBlk = try nextBm.AllocBlock(cursor)
+				cursor = freshBlk + 1
+				try dev.WriteBlock(freshBlk, blockBuf.AsSlice())
+				pendingFree[pendingFreeCount] = curIno.blocks[lastIdx]
+				pendingFreeCount += 1
+				nextIno.blocks[lastIdx] = freshBlk as U32
+				nextIno.blockCrcs[lastIdx] = Crc32c(blockBuf.AsSlice())
+			}
+		} else {
+			// Growing: allocate zero-filled blocks for any new block indices.
+			ZeroSlice(blockBuf.AsSlice())
+			let zeroCrc = Crc32c(blockBuf.AsSlice())
+			var bi = oldBc
+			for bi < newBc {
+				let freshBlk = try nextBm.AllocBlock(cursor)
+				cursor = freshBlk + 1
+				try dev.WriteBlock(freshBlk, blockBuf.AsSlice())
+				nextIno.blocks[bi] = freshBlk as U32
+				nextIno.blockCrcs[bi] = zeroCrc
+				bi += 1
+			}
+		}
+
+		let savedIno = self.inodes[slot]
+		self.inodes[slot] = nextIno
+		let shard0 = slot < INODES_PER_BLOCK
+		match self.CommitMetadata(
+			var dev,
+			var nextBm,
+			self.nextInodeId,
+			shard0,
+			!shard0,
+			false,
+			pendingFree,
+			pendingFreeCount,
+		) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => {
+				self.inodes[slot] = savedIno
+				.Err(e)
+			}
+		}
+	}
+}

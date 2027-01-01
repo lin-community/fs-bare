@@ -1,0 +1,216 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestFaultInjectionRenameMkdirAllAndDualSlotMetaFallback(t: ^testing.Test) {
+	// 1. Deterministic torn-write / power-loss / sync fault sweep on overwriting Rename & MkdirAll.
+	let numBlocks: I64 = 64
+	let baseBacking = MakeZeroList(numBlocks * FS_BLOCK_SIZE)
+	var baseDev = MustDev(baseBacking.AsSlice())
+	var baseFs = MustFormat(var baseDev)
+	_ = match baseFs.CreateFile(var baseDev, b"/old") {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	_ = match baseFs.CreateFile(var baseDev, b"/dst") {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	let oldData = MakePattern(4096, 0xAAAA1111u64)
+	let dstData = MakePattern(4096, 0xBBBB2222u64)
+	_ = match baseFs.WriteFile(var baseDev, b"/old", 0, oldData.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	_ = match baseFs.WriteFile(var baseDev, b"/dst", 0, dstData.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	let preGen = baseFs.Generation()
+
+	var mode: I64 = 0
+	for mode < 3 {
+		var step: I64 = 0
+		for step < 7 {
+			// Overwriting Rename crash recovery.
+			let snap = CloneList(baseBacking)
+			var cdev = MustDev(snap.AsSlice())
+			var cfs = MustMount(cdev)
+			if mode == 0 {
+				cdev.FailAfterNWrites(step)
+			} else if mode == 1 {
+				cdev.FailAfterNWritesTorn(step, 513)
+			} else {
+				cdev.FailNextSync()
+			}
+			_ = cfs.Rename(var cdev, b"/old", b"/dst")
+			cdev.ClearFaults()
+			let rec = MustMount(cdev)
+			let buf = MakeZeroList(4096)
+			if rec.Generation() == preGen {
+				t.Assert(rec.Exists(b"/old"))
+				t.Equal(rec.FreeBlockCount(), numBlocks - 2 - 4 - 2)
+				_ = match rec.ReadFile(cdev, b"/dst", 0, buf.AsSlice()) {
+					.Ok(n) => n
+					.Err(e) => panic e.ToString()
+				}
+				t.Assert(SlicesEq(buf.AsSlice(), dstData.AsSlice()))
+			} else {
+				t.Assert(!rec.Exists(b"/old"))
+				t.Equal(rec.FreeBlockCount(), numBlocks - 2 - 4 - 1)
+				_ = match rec.ReadFile(cdev, b"/dst", 0, buf.AsSlice()) {
+					.Ok(n) => n
+					.Err(e) => panic e.ToString()
+				}
+				t.Assert(SlicesEq(buf.AsSlice(), oldData.AsSlice()))
+			}
+
+			// Multi-level MkdirAll crash recovery.
+			let snap2 = CloneList(baseBacking)
+			var mdev = MustDev(snap2.AsSlice())
+			var mfs = MustMount(mdev)
+			if mode == 0 {
+				mdev.FailAfterNWrites(step)
+			} else if mode == 1 {
+				mdev.FailAfterNWritesTorn(step, 4095)
+			} else {
+				mdev.FailNextSync()
+			}
+			_ = mfs.MkdirAll(var mdev, b"/p1/p2/p3/p4")
+			mdev.ClearFaults()
+			let rec2 = MustMount(mdev)
+			if rec2.Generation() == preGen {
+				t.Assert(!rec2.Exists(b"/p1"))
+			} else {
+				t.Assert(rec2.IsDir(b"/p1/p2/p3/p4"))
+			}
+			t.Equal(rec2.FreeBlockCount(), numBlocks - 2 - 4 - 2)
+			step += 1
+		}
+		mode += 1
+	}
+
+	// 2. Superblock dual-slot recovery when newer superblock is intact but a referenced metadata block is corrupted.
+	var metaTarget: I64 = 0
+	for metaTarget < 3 {
+		let snapMeta = CloneList(baseBacking)
+		var sdev = MustDev(snapMeta.AsSlice())
+		var sfs = MustMount(sdev)
+		let olderGen = sfs.Generation()
+		_ = match sfs.Mkdir(var sdev, b"/newer_only") {
+			.Ok(id) => id
+			.Err(e) => panic e.ToString()
+		}
+		let newerSlot = sfs.ActiveSlot() as I64
+		let sbBuf: Array[U8, 4096] = Array.Zero()
+		match sdev.ReadBlock(newerSlot, sbBuf.AsSlice()) {
+			.Ok(_) => {}
+			.Err(e) => panic e.ToString()
+		}
+		let newerSb = match DecodeSuperblock(sbBuf.AsSlice(), newerSlot as U32, numBlocks) {
+			.Ok(s) => s
+			.Err(e) => panic e.ToString()
+		}
+		let targetBlk = if metaTarget == 0 {
+			newerSb.metaDirBlock as I64
+		} else if metaTarget == 1 {
+			newerSb.metaBitmapBlock as I64
+		} else {
+			newerSb.metaInodeBlock0 as I64
+		}
+		match sdev.CorruptByte(targetBlk, 64, 0xFFu8) {
+			.Ok(_) => {}
+			.Err(e) => panic e.ToString()
+		}
+		let fallback = MustMount(sdev)
+		t.Equal(fallback.Generation(), olderGen)
+		t.Assert(!fallback.Exists(b"/newer_only"))
+		t.Assert(fallback.Exists(b"/old"))
+		metaTarget += 1
+	}
+}
+
+@Test
+fun TestFullVolumeBoundaryNoSpaceRecovery(t: ^testing.Test) {
+	// Minimal 16-block volume: 2 superblocks + 4 metadata blocks = 10 usable free blocks.
+	let backing = MakeZeroList(MIN_VOLUME_BLOCKS * FS_BLOCK_SIZE)
+	var dev = MustDev(backing.AsSlice())
+	var fs = MustFormat(var dev)
+	t.Equal(fs.FreeBlockCount(), 10)
+
+	_ = match fs.CreateFile(var dev, b"/fill.bin") {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	let chunk6 = MakePattern(6 * FS_BLOCK_SIZE, 0x77771111u64)
+	_ = match fs.WriteFile(var dev, b"/fill.bin", 0, chunk6.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(fs.FreeBlockCount(), 4)
+
+	// Append 2 more blocks (needs 2 data + 2 metadata = 4 blocks -> exact fit, leaving 2 free blocks).
+	let chunk2 = MakePattern(2 * FS_BLOCK_SIZE, 0x88882222u64)
+	_ = match fs.WriteFile(var dev, b"/fill.bin", 6 * FS_BLOCK_SIZE, chunk2.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(fs.FreeBlockCount(), 2)
+	let fullGen = fs.Generation()
+
+	// All operations requiring >= 3 COW blocks must cleanly return NoSpace without mutating state.
+	match fs.CreateFile(var dev, b"/overflow.txt") {
+		.Ok(_) => panic "expected NoSpace"
+		.Err(e) => t.Equal(e.kind, FsErrorKind.NoSpace)
+	}
+	match fs.Mkdir(var dev, b"/overflow_dir") {
+		.Ok(_) => panic "expected NoSpace"
+		.Err(e) => t.Equal(e.kind, FsErrorKind.NoSpace)
+	}
+	match fs.MkdirAll(var dev, b"/a/b") {
+		.Ok(_) => panic "expected NoSpace"
+		.Err(e) => t.Equal(e.kind, FsErrorKind.NoSpace)
+	}
+	let extra = MakePattern(FS_BLOCK_SIZE, 0x99993333u64)
+	match fs.WriteFile(var dev, b"/fill.bin", 8 * FS_BLOCK_SIZE, extra.AsSlice()) {
+		.Ok(_) => panic "expected NoSpace"
+		.Err(e) => t.Equal(e.kind, FsErrorKind.NoSpace)
+	}
+	match fs.Rename(var dev, b"/fill.bin", b"/renamed.bin") {
+		.Ok(_) => panic "expected NoSpace"
+		.Err(e) => t.Equal(e.kind, FsErrorKind.NoSpace)
+	}
+	t.Equal(fs.Generation(), fullGen)
+	t.Equal(fs.FreeBlockCount(), 2)
+
+	// Remount from disk and confirm zero corruption and byte-exact payload.
+	var remounted = MustMount(dev)
+	t.Equal(remounted.Generation(), fullGen)
+	t.Equal(remounted.FreeBlockCount(), 2)
+	let verifyTail = MakeZeroList(2 * FS_BLOCK_SIZE)
+	let vn = match remounted.ReadFile(dev, b"/fill.bin", 6 * FS_BLOCK_SIZE, verifyTail.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(vn, 2 * FS_BLOCK_SIZE)
+	t.Assert(SlicesEq(verifyTail.AsSlice(), chunk2.AsSlice()))
+
+	// Truncate to 0 needs only 2 metadata blocks (inode + bitmap), reclaiming all 8 data blocks!
+	match remounted.Truncate(var dev, b"/fill.bin", 0) {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(remounted.FreeBlockCount(), 10)
+
+	// Subsequent mutations succeed cleanly after space is reclaimed.
+	_ = match remounted.MkdirAll(var dev, b"/ok/sub") {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	match remounted.Rename(var dev, b"/fill.bin", b"/ok/sub/empty.bin") {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+	t.Assert(remounted.IsFile(b"/ok/sub/empty.bin"))
+}

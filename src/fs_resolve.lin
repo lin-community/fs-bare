@@ -1,0 +1,249 @@
+//! Multi-level nested path resolution, inode/directory table lookup, and
+//! path-targeted flush helpers for `FsBare`.
+@file:NoGC
+
+def FsBare {
+	/// Validates `path` exists on this mounted volume and flushes the underlying block device.
+	pub fun SyncFile[D](self, var dev: D, path: Slice[U8]) -> Unit ! FsError where D: BlockDevice {
+		_ = try self.ResolveInodeSlot(path)
+		dev.Sync()
+	}
+
+	/// Returns `true` if `path` resolves to an existing file or directory.
+	pub fun Exists(self, path: Slice[U8]) -> Bool {
+		match self.ResolveInodeSlot(path) {
+			.Ok(_) => true
+			.Err(_) => false
+		}
+	}
+
+	/// Returns `true` if `path` resolves to an existing directory.
+	pub fun IsDir(self, path: Slice[U8]) -> Bool {
+		match self.ResolveInodeSlot(path) {
+			.Ok(slot) => self.inodes[slot].kind == .Dir
+			.Err(_) => false
+		}
+	}
+
+	/// Returns `true` if `path` resolves to an existing regular file.
+	pub fun IsFile(self, path: Slice[U8]) -> Bool {
+		match self.ResolveInodeSlot(path) {
+			.Ok(slot) => self.inodes[slot].kind == .File
+			.Err(_) => false
+		}
+	}
+
+	/// Resolves a multi-level absolute path to its inode ID.
+	pub fun ResolveInodeId(self, path: Slice[U8]) -> U32 ! FsError {
+		let slot = try self.ResolveInodeSlot(path)
+		.Ok(self.inodes[slot].id)
+	}
+
+	/// Returns metadata for an existing inode by `inodeId`.
+	pub fun StatByInode(self, inodeId: U32) -> FileStat ! FsError {
+		if !self.mounted {
+			return .Err(NewFsError(.NotMounted, "fs-bare: filesystem is not mounted"))
+		}
+		let slot = self.FindInodeSlot(inodeId)
+		if slot < 0 {
+			return .Err(NewFsError(.NotFound, "fs-bare: inode not found"))
+		}
+		let ino = self.inodes[slot]
+		.Ok(FileStat{
+			inodeId: ino.id
+			kind: ino.kind
+			size: ino.size
+			blockCount: ino.blockCount
+			parentId: ino.parentId
+			generation: ino.generation
+		})
+	}
+
+	/// Resolves the parent directory inode and final component span of a non-root absolute path.
+	pub fun ResolveParentInfo(self, path: Slice[U8]) -> PathParentInfo ! FsError {
+		self.ResolveParent(path)
+	}
+
+	fun FindInodeSlot(self, inodeId: U32) -> I64 {
+		if inodeId == 0u32 {
+			return -1
+		}
+		var i: I64 = 0
+		for i < MAX_INODES {
+			if self.inodes[i].id == inodeId && self.inodes[i].kind != .Free {
+				return i
+			}
+			i += 1
+		}
+		-1
+	}
+
+	fun FindFreeInodeSlot(self) -> I64 {
+		var i: I64 = 1
+		for i < MAX_INODES {
+			if self.inodes[i].kind == .Free {
+				return i
+			}
+			i += 1
+		}
+		-1
+	}
+
+	fun FindDirEntrySlot(self, parentInode: U32, name: Slice[U8]) -> I64 {
+		var i: I64 = 0
+		for i < MAX_DIR_ENTRIES {
+			let ent = self.dirs[i]
+			if ent.childInode != 0u32 && ent.parentInode == parentInode && ent.NameEquals(name) {
+				return i
+			}
+			i += 1
+		}
+		-1
+	}
+
+	fun FindFreeDirSlot(self) -> I64 {
+		var i: I64 = 0
+		for i < MAX_DIR_ENTRIES {
+			if self.dirs[i].childInode == 0u32 {
+				return i
+			}
+			i += 1
+		}
+		-1
+	}
+
+	fun DirHasChildren(self, dirInode: U32) -> Bool {
+		var i: I64 = 0
+		for i < MAX_DIR_ENTRIES {
+			if self.dirs[i].childInode != 0u32 && self.dirs[i].parentInode == dirInode {
+				return true
+			}
+			i += 1
+		}
+		false
+	}
+
+	/// Returns `true` if `ancestorId` is equal to `targetId` or is an ancestor directory of `targetId`.
+	fun IsAncestorDir(self, ancestorId: U32, targetId: U32) -> Bool {
+		var cur = targetId
+		var hops: I64 = 0
+		for hops <= MAX_INODES {
+			if cur == ancestorId {
+				return true
+			}
+			if cur == ROOT_INODE_ID || cur == 0u32 {
+				return false
+			}
+			let slot = self.FindInodeSlot(cur)
+			if slot < 0 {
+				return false
+			}
+			let parent = self.inodes[slot].parentId
+			if parent == cur {
+				return false
+			}
+			cur = parent
+			hops += 1
+		}
+		false
+	}
+
+	/// Resolves an absolute path (e.g. `b"/"` or `b"/dir/file.txt"`) to its inode table slot index.
+	fun ResolveInodeSlot(self, path: Slice[U8]) -> I64 ! FsError {
+		if !self.mounted {
+			return .Err(NewFsError(.NotMounted, "fs-bare: filesystem is not mounted"))
+		}
+		_ = try ValidatePath(path)
+		let n = path.Len()
+		var pos: I64 = 1
+		for pos < n && path[pos] == b'/' {
+			pos += 1
+		}
+		if pos == n {
+			return .Ok(0)
+		}
+
+		var curInode: U32 = ROOT_INODE_ID
+		var curSlot: I64 = 0
+		for pos < n {
+			let start = pos
+			for pos < n && path[pos] != b'/' {
+				pos += 1
+			}
+			let comp = path[start..pos]
+			if self.inodes[curSlot].kind != .Dir {
+				return .Err(NewFsError(.NotDir, "fs-bare: path prefix is not a directory"))
+			}
+			let dirIdx = self.FindDirEntrySlot(curInode, comp)
+			if dirIdx < 0 {
+				return .Err(NewFsError(.NotFound, "fs-bare: path not found"))
+			}
+			curInode = self.dirs[dirIdx].childInode
+			curSlot = self.FindInodeSlot(curInode)
+			if curSlot < 0 {
+				return .Err(NewFsError(.Corrupt, "fs-bare: dangling directory entry"))
+			}
+			for pos < n && path[pos] == b'/' {
+				pos += 1
+			}
+		}
+		.Ok(curSlot)
+	}
+
+	/// Resolves the parent directory inode and final component slice of `path` (rejects `/`).
+	fun ResolveParent(self, path: Slice[U8]) -> PathParentInfo ! FsError {
+		if !self.mounted {
+			return .Err(NewFsError(.NotMounted, "fs-bare: filesystem is not mounted"))
+		}
+		_ = try ValidatePath(path)
+		let n = path.Len()
+		var end = n
+		for end > 1 && path[end - 1] == b'/' {
+			end -= 1
+		}
+		if end <= 1 {
+			return .Err(NewFsError(.InvalidInput, "fs-bare: operation cannot target root '/'"))
+		}
+
+		var curInode: U32 = ROOT_INODE_ID
+		var curSlot: I64 = 0
+		var pos: I64 = 1
+		for pos < end && path[pos] == b'/' {
+			pos += 1
+		}
+		for pos < end {
+			let start = pos
+			for pos < end && path[pos] != b'/' {
+				pos += 1
+			}
+			let compLen = pos - start
+			let comp = path[start..pos]
+
+			var nextPos = pos
+			for nextPos < end && path[nextPos] == b'/' {
+				nextPos += 1
+			}
+			if nextPos >= end {
+				if self.inodes[curSlot].kind != .Dir {
+					return .Err(NewFsError(.NotDir, "fs-bare: parent path is not a directory"))
+				}
+				return .Ok(PathParentInfo{ parentInode: curInode; nameOff: start; nameLen: compLen })
+			}
+
+			if self.inodes[curSlot].kind != .Dir {
+				return .Err(NewFsError(.NotDir, "fs-bare: path prefix is not a directory"))
+			}
+			let dirIdx = self.FindDirEntrySlot(curInode, comp)
+			if dirIdx < 0 {
+				return .Err(NewFsError(.NotFound, "fs-bare: parent directory not found"))
+			}
+			curInode = self.dirs[dirIdx].childInode
+			curSlot = self.FindInodeSlot(curInode)
+			if curSlot < 0 {
+				return .Err(NewFsError(.Corrupt, "fs-bare: dangling parent directory entry"))
+			}
+			pos = nextPos
+		}
+		.Err(NewFsError(.InvalidInput, "fs-bare: invalid path"))
+	}
+}
