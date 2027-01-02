@@ -35,7 +35,7 @@ Zero-GC, 100% safe pure-Lin bare-metal Copy-on-Write (COW) block filesystem desi
 
 ```toml
 [dependencies]
-fs_bare = { pkg = "lin-community/fs-bare", version = ">=0.2.0" }
+fs_bare = { pkg = "lin-community/fs-bare", version = ">=0.2.1" }
 ```
 
 ```lin

@@ -35,7 +35,7 @@
 
 ```toml
 [dependencies]
-fs_bare = { pkg = "lin-community/fs-bare", version = ">=0.2.0" }
+fs_bare = { pkg = "lin-community/fs-bare", version = ">=0.2.1" }
 ```
 
 ```lin
